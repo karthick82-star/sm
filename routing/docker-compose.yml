@@ -1,0 +1,9 @@
+# Self-hosted OSRM routing for Tamil Nadu / South India (OpenStreetMap data).
+# See routing/README.md for the one-time data preparation.
+services:
+  osrm:
+    image: ghcr.io/project-osrm/osrm-backend:latest
+    command: osrm-routed --algorithm mld /data/southern-zone-latest.osrm
+    ports: ["5000:5000"]
+    volumes: ["./data:/data"]
+    restart: unless-stopped

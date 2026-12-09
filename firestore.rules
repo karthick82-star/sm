@@ -1,0 +1,196 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function role() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role; }
+    function notBlocked() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('blocked', false) == false;
+    }
+    function isAdmin() { return signedIn() && role() == 'admin'; }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.role in ['customer', 'mechanic'];
+      allow update: if isAdmin() || (request.auth.uid == uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.get('blocked', false) == resource.data.get('blocked', false));
+    }
+
+    match /mechanics/{uid} {
+      allow read: if signedIn();
+      allow create: if request.auth.uid == uid
+        && request.resource.data.approved == false
+        && request.resource.data.faceVerified == false
+        && request.resource.data.available == false;
+      allow update: if isAdmin() || (request.auth.uid == uid
+        // approval + identity + rating fields are written only by admin or Python backend
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['approved', 'faceVerified', 'faceEnrolled', 'faceVerifiedAt', 'faceConsentAt', 'faceFailedAttempts', 'faceLockedUntil', 'ratingAvg', 'ratingCount'])
+        && request.resource.data.get('bio', '').size() <= 300
+        && request.resource.data.get('shopAddress', '').size() <= 200
+        && request.resource.data.get('services', []) is list
+        // going available needs approval AND profile AND a face check in the last 12h (or admin manual verification)
+        && (request.resource.data.available == false
+            || request.resource.data.available == resource.data.available
+            || (resource.data.approved == true
+                && resource.data.get('profileComplete', false) == true
+                && get(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.registrationPaid == true
+                && (resource.data.faceVerified == true
+                    || ('faceVerifiedAt' in resource.data
+                        && resource.data.faceVerifiedAt > request.time - duration.value(12, 'h'))))));
+      allow delete: if isAdmin();
+    }
+
+    // face templates: never readable/writable from the client (Python backend Admin SDK only)
+    match /faceTemplates/{uid} { allow read, write: if false; }
+
+    // face verification audit logs: readable by admin, written only by Python backend
+    match /faceVerificationLogs/{id} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // customer garage vehicles & maintenance reminders
+    match /vehicles/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && request.resource.data.customerId == request.auth.uid;
+      allow update, delete: if signedIn() && resource.data.customerId == request.auth.uid;
+    }
+    match /maintenanceRecords/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && request.resource.data.customerId == request.auth.uid;
+      allow update, delete: if signedIn() && resource.data.customerId == request.auth.uid;
+    }
+
+    // booking chat messages between customer and mechanic
+    match /conversations/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid
+        || resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && request.resource.data.senderId == request.auth.uid
+        && (request.resource.data.customerId == request.auth.uid
+            || request.resource.data.mechanicId == request.auth.uid);
+    }
+
+    // allowed status moves for a mechanic (nothing can skip a step)
+    function nextOk(from, to) {
+      return (from == 'pending' && (to == 'accepted' || to == 'rejected'))
+        || (from == 'accepted' && to == 'on_the_way')
+        || (from == 'on_the_way' && to == 'arrived')
+        || (from == 'arrived' && to == 'repairing');
+    }
+    function clientMoneyLocked() {
+      return !request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['paymentStatus', 'paymentId', 'receipt', 'paidAt', 'orderId', 'orderAmount', 'settled', 'commission', 'mechanicEarning', 'otpStatus', 'otpVerifiedAt']);
+    }
+
+    match /bookings/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid
+        || resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.paymentStatus == 'unpaid'
+        && !request.resource.data.keys().hasAny(['quote', 'orderId', 'amount', 'receipt'])
+        && notBlocked();
+      // mechanic may change `status` one step at a time up to repairing, set `quote`, and copy their own phone on accept.
+      // completion, OTP, payment, and commission are written only by the Python backend.
+      // customer may cancel their own pending booking.
+      allow update: if resource.data.status != 'completed'
+        && request.resource.data.status != 'completed'
+        && clientMoneyLocked()
+        && (isAdmin() || (resource.data.customerId == request.auth.uid
+        && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'cancelled') || (resource.data.mechanicId == request.auth.uid
+        && get(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.registrationPaid == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'quote', 'rejectionReason', 'estimatedMins', 'repairProgress', 'mechanicPhone'])
+        && (request.resource.data.status == resource.data.status
+            || nextOk(resource.data.status, request.resource.data.status))
+        && (resource.data.paymentStatus != 'paid'
+            || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['quote']))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['mechanicPhone'])
+            || (resource.data.status == 'pending'
+                && request.resource.data.status == 'accepted'
+                && request.resource.data.mechanicPhone == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.phone))
+        && (!('quote' in request.resource.data)
+            || (request.resource.data.quote is number
+                && request.resource.data.quote > 0 && request.resource.data.quote <= 100000))));
+    }
+
+    match /payments/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid
+        || resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow write: if false; // Cloud Functions (admin SDK) only
+    }
+
+    match /locations/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow write: if request.auth.uid == uid;
+    }
+
+    function jobActive(bookingId) {
+      return get(/databases/$(database)/documents/bookings/$(bookingId)).data.status
+        in ['accepted', 'on_the_way', 'arrived', 'repairing'];
+    }
+    match /liveLocations/{bookingId} {
+      allow read: if signedIn() && jobActive(bookingId) && (
+        isAdmin()
+        || request.auth.uid == resource.data.customerId
+        || request.auth.uid == resource.data.mechanicId
+      );
+      allow create, update: if signedIn() && jobActive(bookingId)
+        && get(/databases/$(database)/documents/bookings/$(bookingId)).data.mechanicId == request.auth.uid
+        && request.resource.data.mechanicId == request.auth.uid
+        && request.resource.data.customerId == get(/databases/$(database)/documents/bookings/$(bookingId)).data.customerId
+        && request.resource.data.active == true
+        && request.resource.data.lat is number
+        && request.resource.data.lng is number
+        && request.resource.data.keys().hasOnly(['mechanicId', 'customerId', 'lat', 'lng', 'updatedAt', 'active']);
+      allow delete: if false;
+    }
+
+    match /wallets/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow write: if false;
+    }
+    match /walletTransactions/{id} {
+      allow read: if signedIn() && (resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+    match /withdrawals/{id} {
+      allow read: if signedIn() && (resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+    match /orderOtps/{id} {
+      allow read: if signedIn() && resource.data.customerId == request.auth.uid;
+      allow write: if false;
+    }
+    match /usedOtps/{code} { allow read, write: if false; }
+    match /registrationOrders/{uid} { allow read, write: if false; }
+    match /services/{id} { allow read: if signedIn(); allow write: if isAdmin(); }
+    match /reviews/{id} {
+      allow read: if signedIn();
+      // one review per completed booking (doc id == booking id), written by that booking's customer
+      allow create: if signedIn() && id == request.resource.data.bookingId
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && get(/databases/$(database)/documents/bookings/$(id)).data.customerId == request.auth.uid
+        && get(/databases/$(database)/documents/bookings/$(id)).data.status == 'completed'
+        && get(/databases/$(database)/documents/bookings/$(id)).data.mechanicId == request.resource.data.mechanicId;
+    }
+    match /complaints/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'open' && notBlocked()
+        && get(/databases/$(database)/documents/bookings/$(request.resource.data.bookingId)).data.customerId == request.auth.uid;
+      allow update: if isAdmin();
+    }
+    match /notifications/{id} {
+      allow read: if signedIn() && resource.data.userId == request.auth.uid;
+      // users may only flip `read`; notifications are created by Cloud Functions
+      allow update: if signedIn() && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+    }
+  }
+}

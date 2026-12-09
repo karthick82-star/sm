@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,16 +63,20 @@ DEMO_MECHANICS = [
 class FirebaseService:
     def __init__(self, cred_path: str | None = None):
         if not firebase_admin._apps:
-            path = cred_path or os.getenv("FIREBASE_CREDENTIALS_PATH", "./serviceAccount.json")
-            resolved = Path(path)
-            if not resolved.is_absolute():
-                resolved = Path(__file__).resolve().parent / resolved
-            if not resolved.exists():
-                raise RuntimeError(
-                    f"Firebase service account file not found at {resolved}. "
-                    "Set FIREBASE_CREDENTIALS_PATH in face-backend/.env."
-                )
-            cred = credentials.Certificate(str(resolved))
+            raw_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "").strip()
+            if raw_json:
+                cred = credentials.Certificate(json.loads(raw_json))
+            else:
+                path = cred_path or os.getenv("FIREBASE_CREDENTIALS_PATH", "./serviceAccount.json")
+                resolved = Path(path)
+                if not resolved.is_absolute():
+                    resolved = Path(__file__).resolve().parent / resolved
+                if not resolved.exists():
+                    raise RuntimeError(
+                        f"Firebase service account file not found at {resolved}. "
+                        "Set FIREBASE_CREDENTIALS_JSON or FIREBASE_CREDENTIALS_PATH."
+                    )
+                cred = credentials.Certificate(str(resolved))
             firebase_admin.initialize_app(cred)
         self.db = firestore.client()
 

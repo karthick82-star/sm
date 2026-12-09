@@ -10,9 +10,9 @@ import MechanicWallet from "../components/mechanic/MechanicWallet";
 import BookingChat from "../components/BookingChat";
 import { BarChart } from "../components/Charts";
 import { STATUS_FLOW, STATUS_LABEL, distanceKm, isInsideServiceArea, SERVICE_CENTER } from "../utils/geo";
+import { API_URL } from "../utils/api";
 import { dkey, downloadCsv, fmtDate, inRange } from "../components/admin/adminUtils";
 
-const API_URL = (import.meta.env.VITE_FACE_API_URL || "http://localhost:8001").replace(/\/$/, "");
 const TABS = ["Overview", "Jobs", "Live Map", "Wallet", "Earnings", "Profile"];
 
 export default function MechanicDashboard() {

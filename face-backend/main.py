@@ -37,7 +37,11 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="SpotMechanic Face Auth API", version="1.0.0", lifespan=lifespan)
 
-origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
+origins = [
+    o.strip().rstrip("/")
+    for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    if o.strip() and o.strip() != "*"
+]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,

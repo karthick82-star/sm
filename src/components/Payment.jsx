@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { auth } from "../firebase";
-
-const API_URL = (import.meta.env.VITE_FACE_API_URL || "http://localhost:8001").replace(/\/$/, "");
+import { API_URL } from "../utils/api";
 
 async function postApi(path, body) {
   const token = await auth.currentUser?.getIdToken();

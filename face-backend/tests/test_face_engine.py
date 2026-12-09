@@ -35,3 +35,47 @@ def test_static_spoof_frames_rejected():
     frame = _encode_b64(_synthetic_blank(128))
     with pytest.raises(FaceProcessingError, match="static"):
         engine.verify_live_frames(frame, frame, [0.1] * 128)
+
+
+def test_firebase_credentials_json_invalid_and_missing(monkeypatch, tmp_path):
+    import firebase_admin
+    from firebase_service import FirebaseService
+
+    monkeypatch.setattr(firebase_admin, "_apps", {})
+    monkeypatch.setenv("FIREBASE_CREDENTIALS_JSON", "{bad-json")
+    with pytest.raises(RuntimeError, match="not valid JSON"):
+        FirebaseService()
+
+    monkeypatch.setenv("FIREBASE_CREDENTIALS_JSON", '{"project_id": "x"}')
+    with pytest.raises(RuntimeError, match="missing required"):
+        FirebaseService()
+
+    monkeypatch.delenv("FIREBASE_CREDENTIALS_JSON", raising=False)
+    monkeypatch.setenv("FIREBASE_CREDENTIALS_PATH", str(tmp_path / "missing.json"))
+    with pytest.raises(RuntimeError, match="not found"):
+        FirebaseService()
+
+
+def test_firebase_credentials_json_escaped_newlines(monkeypatch):
+    import firebase_admin
+    from firebase_admin import credentials
+    from firebase_service import FirebaseService
+
+    captured = {}
+
+    def fake_cert(info):
+        captured["info"] = info
+        return object()
+
+    monkeypatch.setattr(firebase_admin, "_apps", {})
+    monkeypatch.setattr(credentials, "Certificate", fake_cert)
+    monkeypatch.setattr(firebase_admin, "initialize_app", lambda c: None)
+    import firebase_admin.firestore as fs_mod
+    monkeypatch.setattr(fs_mod, "client", lambda: object())
+
+    monkeypatch.setenv(
+        "FIREBASE_CREDENTIALS_JSON",
+        '{"project_id":"demo","private_key":"line1\\\\nline2","client_email":"a@b.com"}',
+    )
+    FirebaseService()
+    assert captured["info"]["private_key"] == "line1\nline2"

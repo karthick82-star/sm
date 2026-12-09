@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
 import { auth } from "../../firebase";
+import { API_URL } from "../../utils/api";
 import { fmtDate } from "./adminUtils";
-
-const API_URL = (import.meta.env.VITE_FACE_API_URL || "http://localhost:8001").replace(/\/$/, "");
 
 export function MechanicsTab({ mechs, users, bookings, payments, search, upd }) {
   const [filter, setFilter] = useState("all");

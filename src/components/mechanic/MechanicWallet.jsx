@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { collection, doc, onSnapshot, query, where } from "firebase/firestore";
 import { auth, db } from "../../firebase";
+import { API_URL } from "../../utils/api";
 import { fmtDate } from "../admin/adminUtils";
-
-const API_URL = (import.meta.env.VITE_FACE_API_URL || "http://localhost:8001").replace(/\/$/, "");
 
 function nextTuesdayLabel() {
   const d = new Date();

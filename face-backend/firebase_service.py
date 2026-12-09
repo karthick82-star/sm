@@ -65,7 +65,22 @@ class FirebaseService:
         if not firebase_admin._apps:
             raw_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "").strip()
             if raw_json:
-                cred = credentials.Certificate(json.loads(raw_json))
+                try:
+                    info = json.loads(raw_json)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(
+                        "FIREBASE_CREDENTIALS_JSON is not valid JSON. "
+                        "Paste the full Firebase service account JSON without extra quotes."
+                    ) from exc
+                if not isinstance(info, dict) or not all(
+                    info.get(k) for k in ("project_id", "private_key", "client_email")
+                ):
+                    raise RuntimeError(
+                        "FIREBASE_CREDENTIALS_JSON is missing required service account fields."
+                    )
+                if isinstance(info.get("private_key"), str):
+                    info["private_key"] = info["private_key"].replace("\\n", "\n")
+                cred = credentials.Certificate(info)
             else:
                 path = cred_path or os.getenv("FIREBASE_CREDENTIALS_PATH", "./serviceAccount.json")
                 resolved = Path(path)

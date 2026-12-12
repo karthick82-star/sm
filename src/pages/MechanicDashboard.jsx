@@ -19,6 +19,7 @@ export default function MechanicDashboard() {
   const { profile } = useAuth();
   const [tab, setTab] = useState("Overview");
   const [m, setM] = useState(null);
+  const [wallet, setWallet] = useState(null);
   const [bookings, setBookings] = useState([]);
   const [payments, setPayments] = useState([]);
   const [reviews, setReviews] = useState([]);
@@ -34,6 +35,7 @@ export default function MechanicDashboard() {
   const [earnPeriod, setEarnPeriod] = useState("monthly");
 
   useEffect(() => onSnapshot(doc(db, "mechanics", profile.id), (s) => setM({ id: s.id, ...s.data() })), [profile.id]);
+  useEffect(() => onSnapshot(doc(db, "wallets", profile.id), (s) => setWallet(s.exists() ? s.data() : { registrationPaid: false }), () => {}), [profile.id]);
   useEffect(() => onSnapshot(
     query(collection(db, "bookings"), where("mechanicId", "==", profile.id)),
     (s) => setBookings(s.docs.map((d) => ({ id: d.id, ...d.data() }))
@@ -203,6 +205,11 @@ export default function MechanicDashboard() {
               </div>
             </div>
             <div className="card">
+              {!wallet?.registrationPaid && (
+                <p className="error" style={{ marginBottom: 10 }}>
+                  Initial ₹500 wallet deposit required before accepting orders. Go to the Wallet tab to complete it.
+                </p>
+              )}
               {filteredJobs.length === 0 && <p className="muted">No jobs in this filter.</p>}
               {filteredJobs.map((b) => (
                 <div key={b.id} className="booking">
@@ -218,6 +225,11 @@ export default function MechanicDashboard() {
                   {!["pending", "rejected", "cancelled"].includes(b.status) && b.customerPhone && (
                     <p className="muted">
                       Customer Phone: <a href={`tel:${b.customerPhone}`}><b>{b.customerPhone}</b></a>
+                    </p>
+                  )}
+                  {!["pending", "rejected", "cancelled"].includes(b.status) && b.customerLocation && (
+                    <p className="muted">
+                      Fixed Service Address: <b>{b.customerAddress || `${b.customerLocation.lat.toFixed(5)}, ${b.customerLocation.lng.toFixed(5)}`}</b>
                     </p>
                   )}
                   {b.rejectionReason && <p className="error">Rejected: {b.rejectionReason}</p>}
@@ -254,7 +266,13 @@ export default function MechanicDashboard() {
                   <div className="actions">
                     {b.status === "pending" && (
                       <>
-                        <button className="btn" onClick={() => setStatus(b, "accepted")}>Accept</button>
+                        <button
+                          className="btn"
+                          disabled={!wallet?.registrationPaid}
+                          onClick={() => setStatus(b, "accepted", { mechanicPhone: profile.phone || "" })}
+                        >
+                          Accept
+                        </button>
                         <button className="btn ghost" onClick={() => setRejectId(rejectId === b.id ? null : b.id)}>Reject</button>
                       </>
                     )}
@@ -275,25 +293,21 @@ export default function MechanicDashboard() {
                     )}
                   </div>
 
-                  {b.status === "repairing" && (
+                  {["arrived", "repairing"].includes(b.status) && (
                     <div className="facecard" style={{ marginTop: 8 }}>
-                      <b>Complete Order via Customer OTP</b>
-                      {b.paymentStatus !== "paid" ? (
-                        <p className="muted">Waiting for customer online payment before OTP completion.</p>
-                      ) : (
-                        <div className="actions">
-                          <input
-                            placeholder="Enter 6-digit OTP"
-                            maxLength={6}
-                            value={otpMap[b.id] || ""}
-                            onChange={(e) => setOtpMap({ ...otpMap, [b.id]: e.target.value.replace(/\D/g, "") })}
-                            style={{ maxWidth: 160, margin: 0 }}
-                          />
-                          <button className="btn" disabled={otpBusy} onClick={() => verifyOtp(b.id)}>
-                            {otpBusy ? "Verifying…" : "Verify OTP & Complete"}
-                          </button>
-                        </div>
-                      )}
+                      <b>Complete Service via Customer OTP</b>
+                      <div className="actions">
+                        <input
+                          placeholder="Enter 6-digit OTP"
+                          maxLength={6}
+                          value={otpMap[b.id] || ""}
+                          onChange={(e) => setOtpMap({ ...otpMap, [b.id]: e.target.value.replace(/\D/g, "") })}
+                          style={{ maxWidth: 160, margin: 0 }}
+                        />
+                        <button className="btn" disabled={otpBusy} onClick={() => verifyOtp(b.id)}>
+                          {otpBusy ? "Verifying…" : "Verify OTP & Complete"}
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -325,15 +339,25 @@ export default function MechanicDashboard() {
           </div>
         )}
 
-        {tab === "Live Map" && (
-          <div className="card">
-            <div className="row" style={{ marginBottom: 8 }}>
-              <h3>Live GPS Location</h3>
-              <span className="muted">{m.available ? "Sharing live location with customers" : "Go available to share live GPS"}</span>
+        {tab === "Live Map" && (() => {
+          const activeJob = bookings.find((b) => ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status) && b.customerLocation);
+          return (
+            <div className="card">
+              <div className="row" style={{ marginBottom: 8 }}>
+                <h3>Live GPS Location</h3>
+                <span className="muted">
+                  {m.available ? "Sharing live location with assigned customer" : "Go available to share live GPS"}
+                  {activeJob ? ` · Destination: ${activeJob.customerName}` : ""}
+                </span>
+              </div>
+              <MapView
+                me={me || m.location}
+                mechanics={activeJob ? [{ id: activeJob.id, name: `${activeJob.customerName} (Service Pin)`, location: activeJob.customerLocation }] : []}
+                height={420}
+              />
             </div>
-            <MapView me={me || m.location} mechanics={[]} height={420} />
-          </div>
-        )}
+          );
+        })()}
 
         {tab === "Wallet" && <MechanicWallet mechanicId={profile.id} />}
 

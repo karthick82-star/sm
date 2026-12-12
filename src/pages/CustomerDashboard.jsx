@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { collection, query, where, onSnapshot, addDoc, updateDoc, doc, getDoc, serverTimestamp } from "firebase/firestore";
-import { db } from "../firebase";
+import { auth, db } from "../firebase";
 import { useAuth } from "../AuthContext";
+import { API_URL } from "../utils/api";
 import MapView from "../components/MapView";
 import StatusTracker from "../components/StatusTracker";
 import Payment from "../components/Payment";
@@ -92,16 +93,23 @@ export default function CustomerDashboard() {
   const selected = nearby.find((m) => m.id === sel);
   const activeAssigned = bookings.find((b) => ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status));
 
-  // Fetch private OTPs for paid non-completed bookings
+  // Issue & fetch private OTPs for active assigned bookings (before service completion)
   useEffect(() => {
     bookings
-      .filter((b) => b.paymentStatus === "paid" && b.status !== "completed" && !otps[b.id])
-      .forEach((b) => {
-        getDoc(doc(db, "orderOtps", b.id))
-          .then((s) => {
-            if (s.exists() && s.data().code) setOtps((prev) => ({ ...prev, [b.id]: s.data().code }));
-          })
-          .catch(() => {});
+      .filter((b) => !b.isDemo && ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status) && !otps[b.id])
+      .forEach(async (b) => {
+        try {
+          if (!b.otpStatus) {
+            const token = await auth.currentUser?.getIdToken();
+            await fetch(`${API_URL}/api/orders/issue-otp`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+              body: JSON.stringify({ bookingId: b.id }),
+            });
+          }
+          const s = await getDoc(doc(db, "orderOtps", b.id));
+          if (s.exists() && s.data().code) setOtps((prev) => ({ ...prev, [b.id]: s.data().code }));
+        } catch {}
       });
   }, [bookings]);
 
@@ -248,7 +256,15 @@ export default function CustomerDashboard() {
                 />
                 <button className="btn ghost" type="button" onClick={searchAddress}>Find Address</button>
               </div>
-              <small className="muted">Tip: Click anywhere on the map to move your fixed service pin.</small>
+              <small className="muted">
+                Tip: Click anywhere on the map to move your fixed service pin.
+                {fixedLoc && ` Pinned: ${fixedLoc.lat.toFixed(5)}, ${fixedLoc.lng.toFixed(5)}`}
+              </small>
+              {activeAssigned && (
+                <p className="badge ok" style={{ display: "inline-block", margin: "6px 0" }}>
+                  {liveMechLoc ? `Live Tracking Active: ${activeAssigned.mechanicName} is on the map` : `Assigned to ${activeAssigned.mechanicName} (waiting for live GPS)`}
+                </p>
+              )}
               {geoErr && <p className="error">{geoErr}</p>}
               <MapView
                 me={fixedLoc || me}
@@ -325,9 +341,9 @@ export default function CustomerDashboard() {
                       Mechanic Phone: <a href={`tel:${b.mechanicPhone}`}><b>{b.mechanicPhone}</b></a>
                     </p>
                   )}
-                  {b.paymentStatus === "paid" && b.status !== "completed" && (otps[b.id] || b.serviceOtp) && (
+                  {!b.isDemo && !["pending", "rejected", "cancelled", "completed"].includes(b.status) && (otps[b.id] || b.serviceOtp) && (
                     <p className="badge ok" style={{ display: "inline-block", margin: "6px 0" }}>
-                      Service Completion OTP: <b>{otps[b.id] || b.serviceOtp}</b>
+                      Service Verification OTP: <b>{otps[b.id] || b.serviceOtp}</b>
                     </p>
                   )}
                   {(b.estimatedMins || b.repairProgress) && (
@@ -364,7 +380,11 @@ export default function CustomerDashboard() {
                       <td>{p.receipt || p.id}</td>
                       <td><code>{p.bookingId?.slice(0, 8)}</code></td>
                       <td>₹{p.amount}</td>
-                      <td><span className={`badge ${p.status === "paid" ? "ok" : "bad"}`}>{p.status}</span></td>
+                      <td>
+                        <span className={`badge ${p.status === "paid" ? "ok" : p.status === "pending" ? "warn" : "bad"}`}>
+                          {p.status}
+                        </span>
+                      </td>
                       <td>{fmtDate(p.createdAt)}</td>
                     </tr>
                   ))}

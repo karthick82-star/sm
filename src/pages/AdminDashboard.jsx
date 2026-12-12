@@ -153,7 +153,7 @@ export default function AdminDashboard() {
             {tab === "Finance" && (
               <FinanceTab payments={payments} bookings={bookings} search={search} range={range} />
             )}
-            {tab === "Wallets" && <WalletsTab wallets={wallets} withdrawals={withdrawals} mechs={mechs} />}
+            {tab === "Wallets" && <WalletsTab wallets={wallets} withdrawals={withdrawals} mechs={mechs} bookings={bookings} payments={payments} />}
             {tab === "Live Map" && <LiveMapTab mechs={mechs} bookings={bookings} />}
             {tab === "Complaints" && <ComplaintsTab complaints={complaints} upd={upd} />}
             {tab === "Services" && <ServicesTab svcs={svcs} setErr={setErr} />}

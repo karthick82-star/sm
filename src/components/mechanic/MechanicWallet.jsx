@@ -49,6 +49,7 @@ export default function MechanicWallet({ mechanicId }) {
     ifsc: "",
     bankName: "",
   });
+  const [editingBank, setEditingBank] = useState(false);
 
   useEffect(() => {
     const u1 = onSnapshot(doc(db, "wallets", mechanicId), (s) => setWallet(s.exists() ? s.data() : { registrationPaid: false }), () => {});
@@ -87,32 +88,62 @@ export default function MechanicWallet({ mechanicId }) {
         },
         modal: { ondismiss: () => setBusy(false) },
       });
-      rz.on("payment.failed", (r) => { setErr(r.error?.description || "Payment failed"); setBusy(false); });
+      rz.on("payment.failed", async (r) => {
+        const reason = r.error?.description || "Payment failed";
+        try {
+          await postApi("/api/payment/registration/failed", { orderId: o.orderId, reason });
+        } catch {}
+        setErr(reason);
+        setBusy(false);
+      });
       rz.open();
     } catch (e) { setErr(e.message); setBusy(false); }
   };
 
   const isTuesday = new Date().getDay() === 2;
   const withdrawable = Number(wallet?.balance || 0);
+  const hasSavedBank = Boolean(wallet?.maskedAccount);
+  const canWithdraw = isTuesday && withdrawable > 200 && hasSavedBank;
+  const depositStatus = wallet?.registrationPaid
+    ? "Successful"
+    : wallet?.registrationStatus === "failed"
+      ? "Failed"
+      : wallet?.registrationStatus === "pending"
+        ? "Pending"
+        : "Not Paid";
 
-  const submitWithdrawal = async (e) => {
-    e.preventDefault();
+  const saveBank = async (e) => {
+    e?.preventDefault();
     setErr(""); setMsg("");
-    const amt = Number(form.amount);
-    if (amt < 200) return setErr("Minimum withdrawal amount is ₹200.");
-    if (amt > withdrawable) return setErr("Insufficient withdrawable balance.");
     if (form.accountNumber !== form.confirmAccount) return setErr("Bank account numbers do not match.");
     setBusy(true);
     try {
-      await postApi("/api/wallet/withdraw", {
-        amount: amt,
+      const r = await postApi("/api/wallet/bank-details", {
         accountHolder: form.accountHolder,
         accountNumber: form.accountNumber,
         bankName: form.bankName,
         ifsc: form.ifsc.toUpperCase(),
       });
+      setMsg(`Bank details saved (${r.maskedAccount}).`);
+      setEditingBank(false);
+      setForm((f) => ({ ...f, accountHolder: "", accountNumber: "", confirmAccount: "", ifsc: "", bankName: "" }));
+    } catch (x) { setErr(x.message); }
+    setBusy(false);
+  };
+
+  const submitWithdrawal = async (e) => {
+    e.preventDefault();
+    setErr(""); setMsg("");
+    const amt = Number(form.amount);
+    if (!hasSavedBank) return setErr("Save your bank account details before requesting a withdrawal.");
+    if (withdrawable <= 200) return setErr("Balance must be greater than ₹200 to withdraw.");
+    if (amt < 200) return setErr("Minimum withdrawal amount is ₹200.");
+    if (amt > withdrawable) return setErr("Insufficient withdrawable balance.");
+    setBusy(true);
+    try {
+      await postApi("/api/wallet/withdraw", { amount: amt });
       setMsg("Withdrawal request submitted (Pending admin approval).");
-      setForm({ amount: "", accountHolder: "", accountNumber: "", confirmAccount: "", ifsc: "", bankName: "" });
+      setForm((f) => ({ ...f, amount: "" }));
     } catch (x) { setErr(x.message); }
     setBusy(false);
   };
@@ -123,7 +154,10 @@ export default function MechanicWallet({ mechanicId }) {
         <div className="card">
           <div className="row">
             <div>
-              <h3>Initial ₹500 Platform Wallet Deposit Required</h3>
+              <h3>
+                Initial ₹500 Platform Wallet Deposit Required{" "}
+                <span className={`badge ${depositStatus === "Failed" ? "bad" : "warn"}`}>{depositStatus}</span>
+              </h3>
               <p className="muted">Complete the one-time ₹500 test payment to activate your wallet and accept orders.</p>
             </div>
             <button className="btn" onClick={payDeposit} disabled={busy}>
@@ -151,18 +185,54 @@ export default function MechanicWallet({ mechanicId }) {
               {isTuesday ? "Open Today (Tuesday)" : `Next: ${nextTuesdayLabel()}`}
             </span>
           </div>
-          <p className="muted">Minimum withdrawal: ₹200. Available only on Tuesdays.</p>
+          <p className="muted">
+            {!isTuesday
+              ? "Withdrawals are available only on Tuesdays."
+              : withdrawable <= 200
+                ? "Balance must be greater than ₹200 to request a withdrawal."
+                : !hasSavedBank
+                  ? "Save your bank account details below before requesting a withdrawal."
+                  : `Available to withdraw: ₹${withdrawable.toFixed(0)}`}
+          </p>
           <form onSubmit={submitWithdrawal}>
-            <input type="number" min="200" placeholder="Amount (₹ min 200)" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} required />
-            <input placeholder="Account Holder Name" value={form.accountHolder} onChange={(e) => setForm({ ...form, accountHolder: e.target.value })} required />
-            <input placeholder="Bank Account Number" value={form.accountNumber} onChange={(e) => setForm({ ...form, accountNumber: e.target.value })} required />
-            <input placeholder="Confirm Bank Account Number" value={form.confirmAccount} onChange={(e) => setForm({ ...form, confirmAccount: e.target.value })} required />
-            <input placeholder="IFSC Code (e.g. SBIN0001234)" value={form.ifsc} onChange={(e) => setForm({ ...form, ifsc: e.target.value.toUpperCase() })} required />
-            <input placeholder="Bank Name" value={form.bankName} onChange={(e) => setForm({ ...form, bankName: e.target.value })} required />
-            <button className="btn" type="submit" disabled={!isTuesday || busy || withdrawable < 200}>
-              {isTuesday ? "Request Withdrawal" : "Withdrawals Open Tuesdays Only"}
+            <input
+              type="number"
+              min="200"
+              max={withdrawable}
+              placeholder="Amount (₹ min 200)"
+              value={form.amount}
+              onChange={(e) => setForm({ ...form, amount: e.target.value })}
+              disabled={!canWithdraw || busy}
+              required
+            />
+            <button className="btn" type="submit" disabled={!canWithdraw || busy}>
+              {!isTuesday ? "Withdrawals Open Tuesdays Only" : !hasSavedBank ? "Save Bank Details First" : "Request Withdrawal"}
             </button>
           </form>
+
+          <hr style={{ margin: "16px 0", borderColor: "var(--border)" }} />
+          <div className="row">
+            <h4>Bank Account Details</h4>
+            {hasSavedBank && (
+              <button className="btn ghost" type="button" onClick={() => setEditingBank((v) => !v)}>
+                {editingBank ? "Cancel" : "Update Bank"}
+              </button>
+            )}
+          </div>
+          {hasSavedBank && !editingBank ? (
+            <p className="muted">
+              <b>{wallet.accountHolder}</b> · {wallet.bankName} ({wallet.maskedAccount}) · IFSC: <code>{wallet.ifsc}</code>
+            </p>
+          ) : (
+            <form onSubmit={saveBank}>
+              <input placeholder="Account Holder Name" value={form.accountHolder} onChange={(e) => setForm({ ...form, accountHolder: e.target.value })} required />
+              <input placeholder="Bank Account Number" value={form.accountNumber} onChange={(e) => setForm({ ...form, accountNumber: e.target.value })} required />
+              <input placeholder="Confirm Bank Account Number" value={form.confirmAccount} onChange={(e) => setForm({ ...form, confirmAccount: e.target.value })} required />
+              <input placeholder="IFSC Code (e.g. SBIN0001234)" value={form.ifsc} onChange={(e) => setForm({ ...form, ifsc: e.target.value.toUpperCase() })} required />
+              <input placeholder="Bank Name" value={form.bankName} onChange={(e) => setForm({ ...form, bankName: e.target.value })} required />
+              <button className="btn ghost" type="submit" disabled={busy}>Save Bank Details</button>
+            </form>
+          )}
         </div>
 
         <div className="card">
@@ -183,15 +253,28 @@ export default function MechanicWallet({ mechanicId }) {
         </div>
       </div>
 
-      <div className="card">
+      <div className="card table-wrap">
         <h3>Wallet Transactions ({txns.length})</h3>
         {txns.length === 0 ? <p className="muted">No wallet transactions yet.</p> : (
-          txns.slice(0, 15).map((t) => (
-            <div key={t.id} className="row booking">
-              <span><b>{t.note || t.type}</b> <small className="muted">· {fmtDate(t.createdAt)}</small></span>
-              <b>₹{t.amount}</b>
-            </div>
-          ))
+          <table className="adm-table">
+            <thead><tr><th>Txn ID</th><th>Type</th><th>Order</th><th>Amount</th><th>Status</th><th>Date</th></tr></thead>
+            <tbody>
+              {txns.slice(0, 25).map((t) => (
+                <tr key={t.id}>
+                  <td><code>{t.id.slice(0, 10)}</code></td>
+                  <td>{t.note || t.type}</td>
+                  <td>{t.bookingId ? <code>{t.bookingId.slice(0, 8)}</code> : "—"}</td>
+                  <td><b>₹{t.amount}</b></td>
+                  <td>
+                    <span className={`badge ${t.status === "failed" || t.status === "rejected" ? "bad" : t.status === "pending" ? "warn" : "ok"}`}>
+                      {t.status || "completed"}
+                    </span>
+                  </td>
+                  <td>{fmtDate(t.createdAt)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
       </div>
     </div>

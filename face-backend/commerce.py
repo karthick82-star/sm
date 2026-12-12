@@ -32,6 +32,8 @@ class CommerceError(Exception):
 
 
 def razorpay_keys() -> tuple[str, str]:
+    if os.getenv("RAZORPAY_MODE", "test").strip().lower() != "test":
+        raise CommerceError(400, "Only RAZORPAY_MODE=test is allowed.")
     key_id = os.getenv("RAZORPAY_KEY_ID", "")
     key_secret = os.getenv("RAZORPAY_KEY_SECRET", "")
     if not key_id or not key_secret:
@@ -96,6 +98,7 @@ def normalize_bank(account_holder: str, account_number: str, bank_name: str, ifs
     return {
         "accountHolder": holder,
         "accountNumber": number,
+        "maskedAccount": f"****{number[-4:]}",
         "bankName": bank,
         "ifsc": code,
     }
@@ -103,7 +106,9 @@ def normalize_bank(account_holder: str, account_number: str, bank_name: str, ifs
 
 def withdrawal_error(amount_rupees: float, balance: float, now: datetime) -> str | None:
     if not is_withdrawal_day(now):
-        return "Withdrawals are allowed only on Tuesdays (India time)."
+        return "Withdrawals are available only on Tuesdays."
+    if float(balance) <= MIN_WITHDRAWAL_RUPEES:
+        return f"Balance must be greater than ₹{MIN_WITHDRAWAL_RUPEES} to withdraw."
     if float(amount_rupees) < MIN_WITHDRAWAL_RUPEES:
         return f"Minimum withdrawal is ₹{MIN_WITHDRAWAL_RUPEES}."
     if float(amount_rupees) > float(balance):
@@ -194,20 +199,21 @@ def verify_booking_payment(db, uid: str, booking_id: str, order_id: str, payment
         if amount <= 0:
             raise CommerceError(400, "Booking not payable yet.")
         status = booking.get("status")
-        legacy = status == "completed" and not booking.get("settled")
-        if status not in ACTIVE_STATUSES and not legacy:
+        otp_verified = booking.get("otpStatus") == "verified"
+        post_service = status == "completed" and not booking.get("settled")
+        if status not in ACTIVE_STATUSES and not post_service:
             raise CommerceError(400, "Booking not payable yet.")
 
         wallet_current = {}
-        if legacy and booking.get("mechanicId"):
+        if post_service and booking.get("mechanicId"):
             wallet_snap = db.collection("wallets").document(booking["mechanicId"]).get(transaction=tx)
             wallet_current = wallet_snap.to_dict() if wallet_snap.exists else {}
 
         candidates = [generate_otp_candidate() for _ in range(12)]
         used_refs = [db.collection("usedOtps").document(code) for code in candidates]
-        used_snaps = [ref.get(transaction=tx) for ref in used_refs] if not legacy else []
+        used_snaps = [ref.get(transaction=tx) for ref in used_refs] if not post_service else []
         code = None
-        if not legacy:
+        if not post_service:
             taken = {ref.id for ref, s in zip(used_refs, used_snaps) if s.exists}
             code = pick_unused_otp(taken, candidates)
 
@@ -220,13 +226,13 @@ def verify_booking_payment(db, uid: str, booking_id: str, order_id: str, payment
             "paidAt": now,
             "otpAttempts": 0,
         }
-        if legacy:
+        if post_service:
             shares = split_commission(amount)
             booking_update.update({
                 "settled": True,
                 "commission": shares["commission"],
                 "mechanicEarning": shares["mechanicEarning"],
-                "otpStatus": "legacy",
+                "otpStatus": "verified" if otp_verified else "legacy",
                 "settledAt": now,
             })
         else:
@@ -244,7 +250,7 @@ def verify_booking_payment(db, uid: str, booking_id: str, order_id: str, payment
             "receipt": receipt,
             "testMode": True,
             "createdAt": now,
-            **({"commission": booking_update["commission"], "mechanicEarning": booking_update["mechanicEarning"], "settled": True} if legacy else {"settled": False}),
+            **({"commission": booking_update["commission"], "mechanicEarning": booking_update["mechanicEarning"], "settled": True} if post_service else {"settled": False}),
         })
         if code:
             chosen = used_refs[candidates.index(code)]
@@ -256,11 +262,68 @@ def verify_booking_payment(db, uid: str, booking_id: str, order_id: str, payment
                 "used": False,
                 "createdAt": now,
             })
-        if legacy:
-            _credit_wallet(tx, db, booking.get("mechanicId"), booking_update["mechanicEarning"], booking_id, "Service earning (85%)", wallet_current)
+        if post_service:
+            _credit_wallet(
+                tx, db, booking.get("mechanicId"),
+                booking_update["mechanicEarning"], booking_update["commission"],
+                booking_id, "Service earning (85%)", wallet_current,
+            )
         return {"paid": True, "receipt": receipt, "otpIssued": bool(code)}
 
     return _txn(transaction)
+
+
+def issue_booking_otp(db, uid: str, booking_id: str) -> dict:
+    booking_ref = db.collection("bookings").document(booking_id)
+    otp_ref = db.collection("orderOtps").document(booking_id)
+    transaction = db.transaction()
+
+    @fb_firestore.transactional
+    def _txn(tx):
+        snap = booking_ref.get(transaction=tx)
+        if not snap.exists:
+            raise CommerceError(404, "Booking not found.")
+        booking = snap.to_dict() or {}
+        if uid not in (booking.get("customerId"), booking.get("mechanicId")):
+            raise CommerceError(403, "Not authorized for this booking.")
+        if booking.get("status") not in ACTIVE_STATUSES:
+            return {"otpIssued": False}
+        if otp_ref.get(transaction=tx).exists:
+            return {"otpIssued": True, "already": True}
+
+        candidates = [generate_otp_candidate() for _ in range(12)]
+        used_refs = [db.collection("usedOtps").document(code) for code in candidates]
+        used_snaps = [ref.get(transaction=tx) for ref in used_refs]
+        taken = {ref.id for ref, s in zip(used_refs, used_snaps) if s.exists}
+        code = pick_unused_otp(taken, candidates)
+        now = fb_firestore.SERVER_TIMESTAMP
+        chosen = used_refs[candidates.index(code)]
+        tx.set(chosen, {"bookingId": booking_id, "createdAt": now})
+        tx.set(otp_ref, {
+            "code": code,
+            "customerId": booking.get("customerId"),
+            "mechanicId": booking.get("mechanicId"),
+            "used": False,
+            "createdAt": now,
+        })
+        tx.update(booking_ref, {"otpStatus": "issued", "otpAttempts": 0})
+        return {"otpIssued": True}
+
+    return _txn(transaction)
+
+
+def save_bank_details(db, uid: str, bank: dict) -> dict:
+    require_role(db, uid, {"mechanic"})
+    details = normalize_bank(bank.get("accountHolder", ""), bank.get("accountNumber", ""), bank.get("bankName", ""), bank.get("ifsc", ""))
+    db.collection("wallets").document(uid).set({
+        "bankDetails": details,
+        "maskedAccount": details["maskedAccount"],
+        "bankName": details["bankName"],
+        "ifsc": details["ifsc"],
+        "accountHolder": details["accountHolder"],
+        "updatedAt": fb_firestore.SERVER_TIMESTAMP,
+    }, merge=True)
+    return {"saved": True, "maskedAccount": details["maskedAccount"]}
 
 
 def verify_service_otp(db, uid: str, booking_id: str, otp: str) -> dict:
@@ -282,12 +345,10 @@ def verify_service_otp(db, uid: str, booking_id: str, otp: str) -> dict:
         booking = snap.to_dict() or {}
         if booking.get("mechanicId") != uid:
             raise CommerceError(403, "Not your job.")
-        if booking.get("settled"):
-            raise CommerceError(409, "This order is already settled.")
-        if booking.get("paymentStatus") != "paid":
-            raise CommerceError(400, "Customer payment is required before OTP verification.")
-        if booking.get("status") != "repairing":
-            raise CommerceError(400, "Mark the job as repairing, then enter the OTP to finish it.")
+        if booking.get("otpStatus") == "verified" or booking.get("status") == "completed":
+            raise CommerceError(409, "Service already verified and completed.")
+        if booking.get("status") not in ("arrived", "repairing"):
+            raise CommerceError(400, "Mark as Arrived or Repairing before entering the customer OTP.")
         if int(booking.get("otpAttempts") or 0) >= OTP_ATTEMPT_LIMIT:
             raise CommerceError(429, "Too many incorrect OTP attempts.")
         if not otp_snap.exists:
@@ -300,32 +361,42 @@ def verify_service_otp(db, uid: str, booking_id: str, otp: str) -> dict:
             tx.update(booking_ref, {"otpAttempts": int(booking.get("otpAttempts") or 0) + 1})
             return {"ok": False}
 
-        wallet_ref = db.collection("wallets").document(uid)
-        wallet_snap = wallet_ref.get(transaction=tx)
-        wallet_current = wallet_snap.to_dict() if wallet_snap.exists else {}
-        shares = split_commission(_money(booking.get("quote")))
         now = fb_firestore.SERVER_TIMESTAMP
         tx.update(otp_ref, {"used": True, "usedAt": now})
-        tx.update(booking_ref, {
+        update_data = {
             "status": "completed",
             "otpStatus": "verified",
             "otpVerifiedAt": now,
             "otpAttempts": 0,
-            "settled": True,
-            "settledAt": now,
-            "commission": shares["commission"],
-            "mechanicEarning": shares["mechanicEarning"],
-        })
-        payment_id = booking.get("paymentId")
-        if payment_id:
-            tx.set(db.collection("payments").document(payment_id), {
+        }
+        # If already paid before OTP, settle commission now; otherwise customer pays post-service
+        if booking.get("paymentStatus") == "paid" and not booking.get("settled"):
+            wallet_ref = db.collection("wallets").document(uid)
+            wallet_snap = wallet_ref.get(transaction=tx)
+            wallet_current = wallet_snap.to_dict() if wallet_snap.exists else {}
+            shares = split_commission(_money(booking.get("quote")))
+            update_data.update({
+                "settled": True,
+                "settledAt": now,
                 "commission": shares["commission"],
                 "mechanicEarning": shares["mechanicEarning"],
-                "settled": True,
-            }, merge=True)
-        _credit_wallet(tx, db, uid, shares["mechanicEarning"], booking_id, "Service earning (85%)", wallet_current)
+            })
+            payment_id = booking.get("paymentId")
+            if payment_id:
+                tx.set(db.collection("payments").document(payment_id), {
+                    "commission": shares["commission"],
+                    "mechanicEarning": shares["mechanicEarning"],
+                    "settled": True,
+                }, merge=True)
+            _credit_wallet(
+                tx, db, uid,
+                shares["mechanicEarning"], shares["commission"],
+                booking_id, "Service earning (85%)", wallet_current,
+            )
+
+        tx.update(booking_ref, update_data)
         tx.delete(db.collection("liveLocations").document(booking_id))
-        return {"ok": True, **shares}
+        return {"ok": True}
 
     result = _txn(transaction)
     if not result.get("ok"):
@@ -333,15 +404,26 @@ def verify_service_otp(db, uid: str, booking_id: str, otp: str) -> dict:
     return result
 
 
-def _credit_wallet(tx, db, mechanic_id: str, earning: float, booking_id: str, note: str, current: dict) -> None:
+def _credit_wallet(
+    tx,
+    db,
+    mechanic_id: str,
+    earning: float,
+    commission: float,
+    booking_id: str,
+    note: str,
+    current: dict,
+) -> None:
     wallet_ref = db.collection("wallets").document(mechanic_id)
     balance = _money(current.get("balance")) + earning
     total = _money(current.get("totalEarned")) + earning
+    total_comm = _money(current.get("totalCommission")) + commission
     now = fb_firestore.SERVER_TIMESTAMP
     tx.set(wallet_ref, {
         "mechanicId": mechanic_id,
         "balance": round(balance, 2),
         "totalEarned": round(total, 2),
+        "totalCommission": round(total_comm, 2),
         "totalWithdrawn": _money(current.get("totalWithdrawn")),
         "pendingWithdrawal": _money(current.get("pendingWithdrawal")),
         "registrationPaid": bool(current.get("registrationPaid")),
@@ -350,9 +432,20 @@ def _credit_wallet(tx, db, mechanic_id: str, earning: float, booking_id: str, no
     tx.set(db.collection("walletTransactions").document(), {
         "mechanicId": mechanic_id,
         "type": "credit",
+        "status": "completed",
         "amount": earning,
+        "commission": commission,
         "bookingId": booking_id,
         "note": note,
+        "createdAt": now,
+    })
+    tx.set(db.collection("walletTransactions").document(), {
+        "mechanicId": mechanic_id,
+        "type": "commission",
+        "status": "completed",
+        "amount": commission,
+        "bookingId": booking_id,
+        "note": "Admin commission (15%)",
         "createdAt": now,
     })
 
@@ -366,9 +459,72 @@ def create_registration_order(db, uid: str) -> dict:
     db.collection("registrationOrders").document(uid).set({
         "orderId": order["orderId"],
         "amount": REGISTRATION_FEE_RUPEES,
+        "status": "pending",
         "createdAt": fb_firestore.SERVER_TIMESTAMP,
     })
+    db.collection("wallets").document(uid).set({
+        "mechanicId": uid,
+        "registrationStatus": "pending",
+        "updatedAt": fb_firestore.SERVER_TIMESTAMP,
+    }, merge=True)
     return order
+
+
+def record_failed_registration(db, uid: str, order_id: str = "", reason: str = "") -> dict:
+    require_role(db, uid, {"mechanic"})
+    now = fb_firestore.SERVER_TIMESTAMP
+    wallet_ref = db.collection("wallets").document(uid)
+    snap = wallet_ref.get()
+    if snap.exists and (snap.to_dict() or {}).get("registrationPaid"):
+        return {"recorded": False, "alreadyPaid": True}
+    wallet_ref.set({
+        "mechanicId": uid,
+        "registrationPaid": False,
+        "registrationStatus": "failed",
+        "registrationError": (reason or "Payment failed")[:200],
+        "updatedAt": now,
+    }, merge=True)
+    db.collection("walletTransactions").document().set({
+        "mechanicId": uid,
+        "type": "registration",
+        "status": "failed",
+        "amount": REGISTRATION_FEE_RUPEES,
+        "orderId": order_id,
+        "note": f"Initial ₹500 deposit failed: {(reason or 'Test payment failed')[:120]}",
+        "createdAt": now,
+    })
+    return {"recorded": True, "status": "failed"}
+
+
+def record_failed_payment(db, uid: str, booking_id: str, order_id: str = "", reason: str = "") -> dict:
+    require_role(db, uid, {"customer"})
+    booking_ref = db.collection("bookings").document(booking_id)
+    snap = booking_ref.get()
+    if not snap.exists:
+        raise CommerceError(404, "Booking not found.")
+    booking = snap.to_dict() or {}
+    if booking.get("customerId") != uid:
+        raise CommerceError(403, "Not your booking.")
+    if booking.get("paymentStatus") == "paid":
+        return {"recorded": False, "alreadyPaid": True}
+    now = fb_firestore.SERVER_TIMESTAMP
+    booking_ref.update({
+        "paymentStatus": "failed",
+        "paymentError": (reason or "Payment failed")[:200],
+    })
+    db.collection("payments").document().set({
+        "bookingId": booking_id,
+        "customerId": uid,
+        "mechanicId": booking.get("mechanicId"),
+        "amount": _money(booking.get("quote")),
+        "status": "failed",
+        "type": "service",
+        "orderId": order_id,
+        "reason": (reason or "Payment failed")[:200],
+        "testMode": True,
+        "createdAt": now,
+    })
+    return {"recorded": True, "status": "failed"}
 
 
 def verify_registration_payment(db, uid: str, order_id: str, payment_id: str, signature: str) -> dict:
@@ -394,9 +550,11 @@ def verify_registration_payment(db, uid: str, order_id: str, payment_id: str, si
             "mechanicId": uid,
             "balance": _money(current.get("balance")),
             "totalEarned": _money(current.get("totalEarned")),
+            "totalCommission": _money(current.get("totalCommission")),
             "totalWithdrawn": _money(current.get("totalWithdrawn")),
             "pendingWithdrawal": _money(current.get("pendingWithdrawal")),
             "registrationPaid": True,
+            "registrationStatus": "successful",
             "registrationPaymentId": payment_id,
             "registrationPaidAt": now,
             "updatedAt": now,
@@ -415,8 +573,9 @@ def verify_registration_payment(db, uid: str, order_id: str, payment_id: str, si
         tx.set(db.collection("walletTransactions").document(), {
             "mechanicId": uid,
             "type": "registration",
+            "status": "completed",
             "amount": REGISTRATION_FEE_RUPEES,
-            "note": "Platform registration fee",
+            "note": "Initial ₹500 wallet deposit",
             "createdAt": now,
         })
         return {"paid": True, "receipt": f"REG-{uid[:6].upper()}"}
@@ -424,12 +583,11 @@ def verify_registration_payment(db, uid: str, order_id: str, payment_id: str, si
     return _txn(transaction)
 
 
-def request_withdrawal(db, uid: str, amount: float, bank: dict, now: datetime | None = None) -> dict:
+def request_withdrawal(db, uid: str, amount: float, bank: dict | None = None, now: datetime | None = None) -> dict:
     require_role(db, uid, {"mechanic"})
     mech_snap = db.collection("mechanics").document(uid).get()
     if mech_snap.exists and (mech_snap.to_dict() or {}).get("isDemo"):
         raise CommerceError(403, "Demo mechanics cannot request withdrawals.")
-    details = normalize_bank(bank.get("accountHolder", ""), bank.get("accountNumber", ""), bank.get("bankName", ""), bank.get("ifsc", ""))
     moment = now or datetime.now(IST)
     wallet_ref = db.collection("wallets").document(uid)
     transaction = db.transaction()
@@ -442,6 +600,17 @@ def request_withdrawal(db, uid: str, amount: float, bank: dict, now: datetime | 
         wallet = snap.to_dict() or {}
         if not wallet.get("registrationPaid"):
             raise CommerceError(400, "Pay the ₹500 registration fee before withdrawing.")
+        saved = wallet.get("bankDetails") or {}
+        has_inline = bool(bank and (bank.get("accountNumber") or "").strip())
+        src = bank if has_inline else saved
+        if not src or not src.get("accountNumber"):
+            raise CommerceError(400, "Save your bank account details before requesting a withdrawal.")
+        details = normalize_bank(
+            src.get("accountHolder", ""),
+            src.get("accountNumber", ""),
+            src.get("bankName", ""),
+            src.get("ifsc", ""),
+        )
         balance = _money(wallet.get("balance"))
         message = withdrawal_error(amount, balance, moment)
         if message:
@@ -453,6 +622,11 @@ def request_withdrawal(db, uid: str, amount: float, bank: dict, now: datetime | 
         tx.set(wallet_ref, {
             "balance": round(balance - debit, 2),
             "pendingWithdrawal": round(pending, 2),
+            "bankDetails": details,
+            "maskedAccount": details["maskedAccount"],
+            "bankName": details["bankName"],
+            "ifsc": details["ifsc"],
+            "accountHolder": details["accountHolder"],
             "updatedAt": ts,
         }, merge=True)
         tx.set(withdrawal_ref, {
@@ -465,6 +639,7 @@ def request_withdrawal(db, uid: str, amount: float, bank: dict, now: datetime | 
         tx.set(db.collection("walletTransactions").document(), {
             "mechanicId": uid,
             "type": "withdrawal_hold",
+            "status": "pending",
             "amount": debit,
             "withdrawalId": withdrawal_ref.id,
             "note": "Withdrawal requested",
@@ -527,6 +702,7 @@ def review_withdrawal(db, admin_uid: str, withdrawal_id: str, approve: bool, rea
         tx.set(db.collection("walletTransactions").document(), {
             "mechanicId": mechanic_id,
             "type": kind,
+            "status": "approved" if approve else "rejected",
             "amount": amount,
             "withdrawalId": withdrawal_id,
             "note": note,
@@ -551,13 +727,12 @@ def prepare_service_order(db, uid: str, booking_id: str) -> dict:
         raise CommerceError(409, "Already paid.")
     amount = _money(booking.get("quote"))
     status = booking.get("status")
-    legacy = status == "completed" and not booking.get("settled")
-    if amount <= 0 or (status not in ACTIVE_STATUSES and not legacy):
-        raise CommerceError(400, "Booking not payable yet. The mechanic must accept the job and set a price.")
+    if amount <= 0 or status != "completed":
+        raise CommerceError(400, "Payment opens after OTP service completion and mechanic quote.")
     paise = int(round(amount * 100))
     if booking.get("orderId") and int(booking.get("orderAmount") or 0) == paise:
         key_id, _secret = razorpay_keys()
         return {"orderId": booking["orderId"], "amount": paise, "keyId": key_id, "reused": True}
     order = create_razorpay_order(amount, f"bk_{booking_id[:20]}")
-    ref.update({"orderId": order["orderId"], "orderAmount": paise})
+    ref.update({"orderId": order["orderId"], "orderAmount": paise, "paymentStatus": "pending"})
     return order

@@ -9,7 +9,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from commerce import CommerceError, prepare_service_order, request_withdrawal, review_withdrawal, verify_booking_payment, verify_registration_payment, verify_service_otp, create_registration_order, require_role
+from commerce import CommerceError, prepare_service_order, record_failed_payment, record_failed_registration, request_withdrawal, review_withdrawal, verify_booking_payment, verify_registration_payment, verify_service_otp, create_registration_order, require_role, issue_booking_otp, save_bank_details
 from face_engine import FaceEngine, FaceProcessingError
 from firebase_service import FirebaseService
 
@@ -210,12 +210,25 @@ class VerifyOtpRequest(BaseModel):
     otp: str = Field(..., min_length=6, max_length=6)
 
 
-class WithdrawRequest(BaseModel):
-    amount: float
+class BankDetailsRequest(BaseModel):
     accountHolder: str
     accountNumber: str
     bankName: str
     ifsc: str
+
+
+class WithdrawRequest(BaseModel):
+    amount: float
+    accountHolder: str = ""
+    accountNumber: str = ""
+    bankName: str = ""
+    ifsc: str = ""
+
+
+class FailedPaymentRequest(BaseModel):
+    bookingId: str = ""
+    orderId: str = ""
+    reason: str = ""
 
 
 class ReviewWithdrawalRequest(BaseModel):
@@ -267,10 +280,38 @@ def verify_registration(body: VerifyRegistrationRequest, authorization: str | No
     ))
 
 
+@app.post("/api/payment/failed")
+def fail_payment(body: FailedPaymentRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: record_failed_payment(
+        firebase_svc.db, uid, body.bookingId, body.orderId, body.reason,
+    ))
+
+
+@app.post("/api/payment/registration/failed")
+def fail_registration(body: FailedPaymentRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: record_failed_registration(
+        firebase_svc.db, uid, body.orderId, body.reason,
+    ))
+
+
+@app.post("/api/orders/issue-otp")
+def issue_otp(body: CreateOrderRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: issue_booking_otp(firebase_svc.db, uid, body.bookingId))
+
+
 @app.post("/api/orders/verify-otp")
 def verify_otp(body: VerifyOtpRequest, authorization: str | None = Header(default=None)):
     uid = _uid(authorization)
     return _commerce(lambda: verify_service_otp(firebase_svc.db, uid, body.bookingId, body.otp))
+
+
+@app.post("/api/wallet/bank-details")
+def update_bank_details(body: BankDetailsRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: save_bank_details(firebase_svc.db, uid, body.model_dump()))
 
 
 @app.post("/api/wallet/withdraw")

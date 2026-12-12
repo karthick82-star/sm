@@ -71,13 +71,22 @@ export default function Payment({ b }) {
         },
         modal: { ondismiss: () => setBusy(false) },
       });
-      rz.on("payment.failed", (r) => { setErr(r.error?.description || "Payment failed"); setBusy(false); });
+      rz.on("payment.failed", async (r) => {
+        const reason = r.error?.description || "Payment failed";
+        try {
+          await postApi("/api/payment/failed", { bookingId: b.id, orderId: o.orderId, reason });
+        } catch {}
+        setErr(reason);
+        setBusy(false);
+      });
       rz.open();
     } catch (e) { setErr(e.message); setBusy(false); }
   };
 
   return (
     <div className="actions">
+      {b.paymentStatus === "pending" && <span className="badge warn">Payment Pending</span>}
+      {b.paymentStatus === "failed" && <span className="badge bad">Payment Failed — Retry</span>}
       <button className="btn" onClick={pay} disabled={busy}>{busy ? "Processing…" : `Pay ₹${b.quote}`}</button>
       {err && <span className="error">{err}</span>}
     </div>

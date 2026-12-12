@@ -3,24 +3,33 @@ import { auth } from "../../firebase";
 import { API_URL } from "../../utils/api";
 import { fmtDate } from "./adminUtils";
 
-export function WalletsTab({ wallets, withdrawals, mechs }) {
+export function WalletsTab({ wallets, withdrawals, mechs, bookings = [], payments = [] }) {
   const [busyId, setBusyId] = useState(null);
+  const [rejectReasonMap, setRejectReasonMap] = useState({});
   const [err, setErr] = useState("");
   const mechName = (id) => mechs.find((m) => m.id === id)?.name || id?.slice(0, 8);
 
+  const totalCustomerPayments = payments
+    .filter((p) => p.status === "paid" && p.type !== "registration")
+    .reduce((s, p) => s + Number(p.amount || 0), 0);
   const totalComm = wallets.reduce((s, w) => s + Number(w.totalCommission || 0), 0);
+  const totalEarned = wallets.reduce((s, w) => s + Number(w.totalEarned || 0), 0);
   const totalBal = wallets.reduce((s, w) => s + Number(w.balance || 0), 0);
   const regCount = wallets.filter((w) => w.registrationPaid).length;
+  const approvedW = withdrawals.filter((w) => w.status === "approved" || w.status === "paid").length;
+  const rejectedW = withdrawals.filter((w) => w.status === "rejected").length;
+  const settledOrders = bookings.filter((b) => b.settled || b.paymentStatus === "paid");
 
   const review = async (id, approve) => {
     setErr(""); setBusyId(id);
     try {
       const token = await auth.currentUser?.getIdToken();
       const path = approve ? `/api/wallet/withdrawals/${id}/approve` : `/api/wallet/withdrawals/${id}/reject`;
+      const reason = (rejectReasonMap[id] || "").trim() || "Rejected by admin";
       const res = await fetch(`${API_URL}${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify(approve ? {} : { reason: "Rejected by admin" }),
+        body: JSON.stringify(approve ? {} : { reason }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Action failed");
@@ -31,10 +40,12 @@ export function WalletsTab({ wallets, withdrawals, mechs }) {
   return (
     <div className="stack">
       <div className="stats">
+        <div className="card stat"><small>Customer Payments</small><h2>₹{totalCustomerPayments.toLocaleString("en-IN")}</h2></div>
         <div className="card stat"><small>15% Admin Commission</small><h2>₹{totalComm.toLocaleString("en-IN")}</h2></div>
-        <div className="card stat"><small>Mechanic Wallet Balances</small><h2>₹{totalBal.toLocaleString("en-IN")}</h2></div>
-        <div className="card stat"><small>₹500 Deposits Paid</small><h2>{regCount}</h2></div>
-        <div className="card stat"><small>Pending Withdrawals</small><h2>{withdrawals.filter((w) => w.status === "pending").length}</h2></div>
+        <div className="card stat"><small>85% Mechanic Earnings</small><h2>₹{totalEarned.toLocaleString("en-IN")}</h2></div>
+        <div className="card stat"><small>Wallet Balances</small><h2>₹{totalBal.toLocaleString("en-IN")}</h2></div>
+        <div className="card stat"><small>₹500 Deposits</small><h2>{regCount} (₹{(regCount * 500).toLocaleString("en-IN")})</h2></div>
+        <div className="card stat"><small>Withdrawals (P / A / R)</small><h2>{withdrawals.filter((w) => w.status === "pending").length} / {approvedW} / {rejectedW}</h2></div>
       </div>
 
       {err && <p className="error">{err}</p>}
@@ -55,6 +66,12 @@ export function WalletsTab({ wallets, withdrawals, mechs }) {
                   <td>
                     {w.status === "pending" && (
                       <div className="actions">
+                        <input
+                          placeholder="Reject reason…"
+                          value={rejectReasonMap[w.id] || ""}
+                          onChange={(e) => setRejectReasonMap({ ...rejectReasonMap, [w.id]: e.target.value })}
+                          style={{ maxWidth: 140, margin: 0 }}
+                        />
                         <button className="btn" disabled={busyId === w.id} onClick={() => review(w.id, true)}>Approve</button>
                         <button className="btn ghost" disabled={busyId === w.id} onClick={() => review(w.id, false)}>Reject</button>
                       </div>
@@ -81,6 +98,27 @@ export function WalletsTab({ wallets, withdrawals, mechs }) {
                   <td>₹{Number(w.promoBalance || 0).toFixed(0)}</td>
                   <td>₹{Number(w.totalEarned || 0).toFixed(0)}</td>
                   <td>₹{Number(w.totalCommission || 0).toFixed(0)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+      <div className="card table-wrap">
+        <h3>Order Commission Breakdown ({settledOrders.length})</h3>
+        {settledOrders.length === 0 ? <p className="muted">No settled orders yet.</p> : (
+          <table className="adm-table">
+            <thead><tr><th>Order ID</th><th>Customer</th><th>Mechanic</th><th>Total</th><th>Admin (15%)</th><th>Mechanic (85%)</th><th>Status</th></tr></thead>
+            <tbody>
+              {settledOrders.slice(0, 30).map((b) => (
+                <tr key={b.id}>
+                  <td><code>{b.id.slice(0, 8)}</code></td>
+                  <td>{b.customerName}</td>
+                  <td>{b.mechanicName}</td>
+                  <td>₹{Number(b.quote || 0).toFixed(0)}</td>
+                  <td>₹{Number(b.commission ?? Number(b.quote || 0) * 0.15).toFixed(0)}</td>
+                  <td>₹{Number(b.mechanicEarning ?? Number(b.quote || 0) * 0.85).toFixed(0)}</td>
+                  <td><span className="badge ok">{b.paymentStatus}</span></td>
                 </tr>
               ))}
             </tbody>

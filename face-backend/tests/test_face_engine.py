@@ -79,3 +79,18 @@ def test_firebase_credentials_json_escaped_newlines(monkeypatch):
     )
     FirebaseService()
     assert captured["info"]["private_key"] == "line1\nline2"
+
+
+def test_commission_and_tuesday_withdrawal():
+    from datetime import datetime
+    from commerce import IST, split_commission, withdrawal_error
+
+    s = split_commission(1000)
+    assert s["commission"] == 150.0
+    assert s["mechanicEarning"] == 850.0
+
+    tuesday = datetime(2026, 12, 8, 12, 0, tzinfo=IST)  # Dec 8, 2026 is Tuesday
+    wednesday = datetime(2026, 12, 9, 12, 0, tzinfo=IST)
+    assert "Tuesday" in (withdrawal_error(200, 500, wednesday) or "")
+    assert "greater than" in (withdrawal_error(200, 200, tuesday) or "")
+    assert withdrawal_error(250, 500, tuesday) is None

@@ -45,6 +45,13 @@ from operations import (
     update_mechanic_location,
     upsert_service_zone,
 )
+from weather_rewards import (
+    admin_demo_reward_action,
+    get_weather_for_location,
+    redeem_reward_points,
+    sync_online_session_rewards,
+    update_demo_weather_settings,
+)
 from face_engine import FaceEngine, FaceProcessingError
 from firebase_service import FirebaseService
 
@@ -347,6 +354,17 @@ class MechanicPresenceRequest(BaseModel):
     lng: float | None = None
 
 
+class DemoWeatherRequest(BaseModel):
+    enabled: bool = False
+    simulatedWeather: str = "Normal"
+    simulatedHours: int = 0
+
+
+class DemoRewardRequest(BaseModel):
+    mechanicId: str
+    action: str
+
+
 def _uid(authorization: str | None) -> str:
     if firebase_svc is None:
         raise HTTPException(status_code=503, detail="Backend not initialized.")
@@ -562,3 +580,40 @@ def api_nearby_mechanics(
 ):
     _uid(authorization)
     return _commerce(lambda: {"mechanics": query_nearby_mechanics(firebase_svc.db, lat, lng, radiusKm, service)})
+
+
+@app.get("/api/weather")
+def api_get_weather(
+    lat: float,
+    lng: float,
+    saveLog: bool = True,
+    authorization: str | None = Header(default=None),
+):
+    uid = _uid(authorization)
+    return _commerce(lambda: get_weather_for_location(firebase_svc.db, uid, lat, lng, save_log=saveLog))
+
+
+@app.post("/api/mechanic/rewards/sync")
+def api_sync_rewards(authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: sync_online_session_rewards(firebase_svc.db, uid))
+
+
+@app.post("/api/mechanic/rewards/redeem")
+def api_redeem_rewards(authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: redeem_reward_points(firebase_svc.db, uid))
+
+
+@app.post("/api/admin/demo-weather")
+def api_demo_weather(body: DemoWeatherRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: update_demo_weather_settings(
+        firebase_svc.db, uid, body.enabled, body.simulatedWeather, body.simulatedHours,
+    ))
+
+
+@app.post("/api/admin/demo-reward")
+def api_demo_reward(body: DemoRewardRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: admin_demo_reward_action(firebase_svc.db, uid, body.mechanicId, body.action))

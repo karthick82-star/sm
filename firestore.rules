@@ -141,6 +141,26 @@ service cloud.firestore {
       allow write: if false;
     }
     match /fcmTokens/{uid} { allow read, write: if false; }
+    match /weather_logs/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+    match /mechanic_online_sessions/{id} {
+      allow read: if signedIn() && (resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+    match /mechanic_rewards/{id} {
+      allow read: if signedIn() && (resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+    match /mechanic_redemptions/{id} {
+      allow read: if signedIn() && (resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+    match /demo_weather_settings/{id} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
     match /reviews/{id} {
       allow read: if signedIn();
       // one review per completed booking (doc id == booking id), written by that booking's customer

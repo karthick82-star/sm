@@ -18,6 +18,12 @@ from commerce import (
     require_role,
 )
 from geohash_util import encode_geohash, geohash_query_bounds
+from weather_rewards import (
+    end_online_session,
+    get_weather_for_location,
+    start_online_session,
+    sync_online_session_rewards,
+)
 
 LOCATION_TTL_SECONDS = 120
 
@@ -233,6 +239,9 @@ def create_booking(db, uid: str, payload: dict) -> dict:
     service = (payload.get("service") or "repair").strip()[:50]
     priority = "emergency" if payload.get("priority") == "emergency" else "normal"
     estimate = calculate_fare_estimate(service, dist_km, zone=zone, priority=priority)
+    weather = get_weather_for_location(db, uid, lat, lng, save_log=True)
+    weather_surcharge = float(weather.get("surcharge") or 0.0)
+    total_estimate = round(estimate["estimatedFare"] + weather_surcharge, 2)
     damage_photos = _validate_photos(payload.get("damagePhotos"))
 
     booking_ref = db.collection("bookings").document()
@@ -250,8 +259,13 @@ def create_booking(db, uid: str, payload: dict) -> dict:
         "customerAddress": (payload.get("customerAddress") or "").strip()[:300],
         "zoneId": zone["id"] if zone else None,
         "zoneName": zone["name"] if zone else None,
-        "estimatedFare": estimate["estimatedFare"],
-        "fareBreakdown": estimate,
+        "baseServiceEstimate": estimate["estimatedFare"],
+        "weatherCondition": weather["weatherCondition"],
+        "weatherSurcharge": weather_surcharge,
+        "weatherReason": weather["reason"],
+        "weatherDemoMode": bool(weather.get("demoMode")),
+        "estimatedFare": total_estimate,
+        "fareBreakdown": {**estimate, "weatherSurcharge": weather_surcharge, "weatherCondition": weather["weatherCondition"], "estimatedFare": total_estimate},
         "damagePhotos": damage_photos,
         "isDemo": bool(mech.get("isDemo")),
         "demoMode": True,
@@ -524,6 +538,7 @@ def set_mechanic_presence(db, uid: str, online: bool, lat: float | None = None, 
     now = fb_firestore.SERVER_TIMESTAMP
 
     if not online:
+        end_online_session(db, uid)
         mech_ref.set({
             "mechanicId": uid,
             "isOnline": False,
@@ -565,7 +580,8 @@ def set_mechanic_presence(db, uid: str, online: bool, lat: float | None = None, 
         "lastLocationUpdate": now,
         "lastOnlineUpdate": now,
     }, merge=True)
-    return {"isOnline": True, "isAvailable": not busy, "geohash": geohash}
+    sess = start_online_session(db, uid)
+    return {"isOnline": True, "isAvailable": not busy, "geohash": geohash, "sessionId": sess["sessionId"]}
 
 
 def update_mechanic_location(db, uid: str, lat: float, lng: float) -> dict:
@@ -592,7 +608,8 @@ def update_mechanic_location(db, uid: str, lat: float, lng: float) -> dict:
     active_id = mech.get("currentBookingId")
     if active_id:
         update_live_location(db, uid, active_id, vlat, vlng)
-    return {"updated": True, "geohash": geohash, "activeBookingId": active_id}
+    reward_sync = sync_online_session_rewards(db, uid)
+    return {"updated": True, "geohash": geohash, "activeBookingId": active_id, "rewardSync": reward_sync}
 
 
 def query_nearby_mechanics(db, lat: float, lng: float, radius_km: float = 15.0, service: str = "", now_sec: float | None = None) -> list[dict[str, Any]]:

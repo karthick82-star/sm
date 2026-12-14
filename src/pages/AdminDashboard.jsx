@@ -14,6 +14,7 @@ import {
 } from "../components/admin/AdminOperations";
 import { WalletsTab } from "../components/admin/AdminWallets";
 import { ZonesTab, SosTab } from "../components/admin/AdminZonesSos";
+import { WeatherDemoTab } from "../components/admin/AdminWeatherDemo";
 
 const NAV = [
   "Overview",
@@ -23,6 +24,7 @@ const NAV = [
   "Bookings",
   "Finance",
   "Wallets",
+  "Weather & Demo",
   "Service Zones",
   "SOS Alerts",
   "Live Map",
@@ -53,6 +55,10 @@ export default function AdminDashboard() {
   const [withdrawals, setWithdrawals] = useState([]);
   const [zones, setZones] = useState([]);
   const [sosAlerts, setSosAlerts] = useState([]);
+  const [demoSettings, setDemoSettings] = useState(null);
+  const [onlineSessions, setOnlineSessions] = useState([]);
+  const [mechRewards, setMechRewards] = useState([]);
+  const [mechRedemptions, setMechRedemptions] = useState([]);
 
   useEffect(() => {
     setLoading(true);
@@ -79,6 +85,10 @@ export default function AdminDashboard() {
       onSnapshot(collection(db, "sosAlerts"), (s) => setSosAlerts(
         s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))
       ), () => {}),
+      onSnapshot(doc(db, "demo_weather_settings", "global"), (s) => setDemoSettings(s.exists() ? s.data() : null), () => {}),
+      onSnapshot(collection(db, "mechanic_online_sessions"), h(setOnlineSessions), () => {}),
+      onSnapshot(collection(db, "mechanic_rewards"), h(setMechRewards), () => {}),
+      onSnapshot(collection(db, "mechanic_redemptions"), h(setMechRedemptions), () => {}),
     ];
     return () => unsubs.forEach((u) => u());
   }, [profile.id, reloadKey]);
@@ -168,6 +178,16 @@ export default function AdminDashboard() {
               <FinanceTab payments={payments} bookings={bookings} search={search} range={range} />
             )}
             {tab === "Wallets" && <WalletsTab wallets={wallets} withdrawals={withdrawals} mechs={mechs} bookings={bookings} payments={payments} />}
+            {tab === "Weather & Demo" && (
+              <WeatherDemoTab
+                demoSettings={demoSettings}
+                mechs={mechs}
+                rewards={mechRewards}
+                redemptions={mechRedemptions}
+                sessions={onlineSessions}
+                setErr={setErr}
+              />
+            )}
             {tab === "Service Zones" && <ZonesTab zones={zones} setErr={setErr} />}
             {tab === "SOS Alerts" && <SosTab sosAlerts={sosAlerts} setErr={setErr} />}
             {tab === "Live Map" && <LiveMapTab mechs={mechs} bookings={bookings} />}

@@ -7,14 +7,16 @@ import StatusTracker from "../components/StatusTracker";
 import QuoteInput from "../components/QuoteInput";
 import MechanicProfile from "../components/MechanicProfile";
 import MechanicWallet from "../components/mechanic/MechanicWallet";
+import MechanicRewards from "../components/mechanic/MechanicRewards";
+import WeatherCard from "../components/WeatherCard";
 import BookingChat from "../components/BookingChat";
 import { BarChart } from "../components/Charts";
-import { DEFAULT_ZONES, STATUS_FLOW, STATUS_LABEL, distanceKm, getRoute, isInsideServiceArea } from "../utils/geo";
-import { apiPost } from "../utils/api";
+import { DEFAULT_ZONES, STATUS_FLOW, STATUS_LABEL, TRICHY_CENTER, distanceKm, getRoute, isInsideServiceArea } from "../utils/geo";
+import { apiGet, apiPost } from "../utils/api";
 import { prepareBookingPhoto } from "../utils/photos";
 import { dkey, downloadCsv, fmtDate, inRange } from "../components/admin/adminUtils";
 
-const TABS = ["Overview", "Jobs", "Live Map", "Wallet", "Earnings", "Profile"];
+const TABS = ["Overview", "Jobs", "Live Map", "Wallet", "Rewards", "Earnings", "Profile"];
 
 export default function MechanicDashboard() {
   const { profile } = useAuth();
@@ -22,6 +24,8 @@ export default function MechanicDashboard() {
   const [m, setM] = useState(null);
   const [wallet, setWallet] = useState(null);
   const [zones, setZones] = useState(DEFAULT_ZONES);
+  const [weather, setWeather] = useState(null);
+  const [demoWeatherTrigger, setDemoWeatherTrigger] = useState(0);
   const [bookings, setBookings] = useState([]);
   const [payments, setPayments] = useState([]);
   const [reviews, setReviews] = useState([]);
@@ -53,6 +57,15 @@ export default function MechanicDashboard() {
   useEffect(() => onSnapshot(collection(db, "serviceZones"), (s) => {
     if (!s.empty) setZones(s.docs.map((d) => ({ id: d.id, ...d.data() })));
   }, () => { }), []);
+  useEffect(() => onSnapshot(doc(db, "demo_weather_settings", "global"), () => setDemoWeatherTrigger((n) => n + 1), () => {}), []);
+
+  useEffect(() => {
+    const loc = me || m?.location || TRICHY_CENTER;
+    const load = () => apiGet(`/api/weather?lat=${loc.lat}&lng=${loc.lng}&saveLog=false`).then(setWeather).catch(() => {});
+    load();
+    const id = setInterval(load, 12 * 60 * 1000);
+    return () => clearInterval(id);
+  }, [me?.lat?.toFixed(2), me?.lng?.toFixed(2), m?.location?.lat?.toFixed(2), demoWeatherTrigger]);
   useEffect(() => onSnapshot(
     query(collection(db, "bookings"), where("mechanicId", "==", profile.id)),
     (s) => setBookings(s.docs.map((d) => ({ id: d.id, ...d.data() }))
@@ -280,8 +293,9 @@ export default function MechanicDashboard() {
         {tab === "Overview" && (
           <div className="stack">
             <div className="demo-banner">
-              <b>DEMO MONEY MODE:</b> Virtual Wallet Balance <b>₹{Number(wallet?.balance ?? 1000).toFixed(0)}</b> (includes one-time ₹1,000 demo credit — non-real funds).
+              <b>DEMO MONEY MODE:</b> Virtual Wallet Balance <b>₹{Number(wallet?.balance ?? 1000).toFixed(0)}</b> · Reward Points: <b>{Number(wallet?.rewardPoints || 0)} pts</b> (100 pts / 24h online · 500 pts = ₹100).
             </div>
+            <WeatherCard weather={weather} />
             <div className="stats">
               <div className="card stat"><small>Total Bookings</small><h2>{bookings.length}</h2><small className="muted">{todayCount} today</small></div>
               <div className="card stat"><small>Pending / Active</small><h2>{pendingCount} / {activeCount}</h2></div>
@@ -506,6 +520,7 @@ export default function MechanicDashboard() {
         })()}
 
         {tab === "Wallet" && <MechanicWallet mechanicId={profile.id} />}
+        {tab === "Rewards" && <MechanicRewards mechanicId={profile.id} mechanic={m} />}
 
         {tab === "Earnings" && (
           <div className="stack">

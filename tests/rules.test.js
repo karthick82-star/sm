@@ -194,9 +194,13 @@ describe("mechanic profile & services", () => {
     await assertFails(updateDoc(doc(as("mech1"), "services/puncture"), { active: false }));
     await assertSucceeds(setDoc(doc(as("admin1"), "services/ac-repair"), { name: "AC repair", active: true }));
   });
-  it("serviceZones, sosAlerts, and fcmTokens lock client writes", async () => {
+  it("serviceZones, sosAlerts, fcmTokens, weather, and reward collections lock client writes", async () => {
     await assertFails(setDoc(doc(as("cust1"), "serviceZones/z1"), { name: "x" }));
     await assertFails(setDoc(doc(as("cust1"), "sosAlerts/s1"), { customerId: "cust1" }));
     await assertFails(setDoc(doc(as("cust1"), "fcmTokens/cust1"), { token: "abc" }));
+    await assertFails(setDoc(doc(as("mech1"), "mechanic_rewards/r1"), { mechanicId: "mech1", points: 9999 }));
+    await assertFails(setDoc(doc(as("mech1"), "mechanic_redemptions/d1"), { mechanicId: "mech1", cashAmount: 999 }));
+    await assertFails(setDoc(doc(as("cust1"), "mechanic_online_sessions/s1"), { mechanicId: "cust1" }));
+    await assertFails(setDoc(doc(as("mech1"), "demo_weather_settings/global"), { enabled: true }));
   });
 });

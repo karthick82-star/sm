@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { collection, query, where, orderBy, startAt, endAt, onSnapshot, updateDoc, doc, getDoc } from "firebase/firestore";
 import { db } from "../firebase";
 import { useAuth } from "../AuthContext";
-import { apiPost } from "../utils/api";
+import { apiGet, apiPost } from "../utils/api";
 import MapView from "../components/MapView";
+import WeatherCard from "../components/WeatherCard";
 import StatusTracker from "../components/StatusTracker";
 import Payment from "../components/Payment";
 import BookingExtras from "../components/BookingExtras";
@@ -30,6 +31,9 @@ export default function CustomerDashboard() {
   const [geoErr, setGeoErr] = useState("");
   const [mechsById, setMechsById] = useState({});
   const [zones, setZones] = useState(DEFAULT_ZONES);
+  const [weather, setWeather] = useState(null);
+  const [weatherBusy, setWeatherBusy] = useState(false);
+  const [demoWeatherTrigger, setDemoWeatherTrigger] = useState(0);
   const [bookings, setBookings] = useState([]);
   const [payments, setPayments] = useState([]);
   const [sosAlerts, setSosAlerts] = useState([]);
@@ -143,6 +147,28 @@ export default function CustomerDashboard() {
     (s) => setSosAlerts(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
     () => {}
   ), [profile.id]);
+
+  useEffect(() => onSnapshot(
+    doc(db, "demo_weather_settings", "global"),
+    () => setDemoWeatherTrigger((n) => n + 1),
+    () => {}
+  ), []);
+
+  const fetchWeather = async (saveLog = false) => {
+    const loc = fixedLoc || me || TRICHY_CENTER;
+    setWeatherBusy(true);
+    try {
+      const w = await apiGet(`/api/weather?lat=${loc.lat}&lng=${loc.lng}&saveLog=${saveLog}`);
+      setWeather(w);
+    } catch {}
+    setWeatherBusy(false);
+  };
+
+  useEffect(() => {
+    fetchWeather(true);
+    const id = setInterval(() => fetchWeather(false), 12 * 60 * 1000);
+    return () => clearInterval(id);
+  }, [(fixedLoc || me)?.lat?.toFixed(2), (fixedLoc || me)?.lng?.toFixed(2), demoWeatherTrigger]);
 
   useEffect(() => onSnapshot(
     query(collection(db, "payments"), where("customerId", "==", profile.id)),
@@ -403,6 +429,7 @@ export default function CustomerDashboard() {
             <div className="demo-banner">
               <b>DEMO MODE ACTIVE:</b> All service bookings and Razorpay test payments are simulated — no real money is charged.
             </div>
+            <WeatherCard weather={weather} onRefresh={() => fetchWeather(true)} busy={weatherBusy} />
             <div className="stats">
               <div className="card stat"><small>Total Bookings</small><h2>{bookings.length}</h2></div>
               <div className="card stat"><small>Active Services</small><h2>{activeBookings.length}</h2></div>
@@ -426,6 +453,7 @@ export default function CustomerDashboard() {
         {tab === "Book & Track" && (
           <div className="grid2">
             <section className="card">
+              <WeatherCard weather={weather} onRefresh={() => fetchWeather(true)} busy={weatherBusy} />
               <div className="row" style={{ marginBottom: 8 }}>
                 <h3 style={{ margin: 0 }}>Live Trichy Map & Tracking</h3>
                 <select
@@ -561,12 +589,14 @@ export default function CustomerDashboard() {
               {fareEstimate && (
                 <div className="fare-box">
                   <div className="row">
-                    <b>Estimated Demo Fare</b>
-                    <b>₹{fareEstimate.estimatedFare}</b>
+                    <b>Estimated Total Payable (Demo)</b>
+                    <b>₹{fareEstimate.estimatedFare + Number(weather?.surcharge || 0)}</b>
                   </div>
                   <small className="muted">
-                    Base ₹{fareEstimate.baseCharge} + Distance ({fareEstimate.distanceKm} km × ₹{fareEstimate.perKmRate}) ₹{fareEstimate.distanceCharge}
-                    {fareEstimate.priorityFee > 0 ? ` + Emergency ₹${fareEstimate.priorityFee}` : ""}
+                    Normal Service Estimate: ₹{fareEstimate.estimatedFare} (Base ₹{fareEstimate.baseCharge} + Distance {fareEstimate.distanceKm} km × ₹{fareEstimate.perKmRate}
+                    {fareEstimate.priorityFee > 0 ? ` + Emergency ₹${fareEstimate.priorityFee}` : ""})
+                    <br />
+                    Weather Surcharge ({weather?.weatherCondition || "Normal"}): <b>{Number(weather?.surcharge || 0) > 0 ? `+₹${weather.surcharge}` : "₹0"}</b>
                     <br />
                     {fareEstimate.disclaimer}
                   </small>
@@ -609,9 +639,11 @@ export default function CustomerDashboard() {
                       Service Verification OTP: <b>{otps[b.id] || b.serviceOtp}</b>
                     </p>
                   )}
-                  {(b.estimatedMins || b.repairProgress || b.estimatedFare) && (
+                  {(b.estimatedMins || b.repairProgress || b.estimatedFare || b.weatherSurcharge > 0) && (
                     <p className="muted">
-                      {b.estimatedFare ? `Est. Fare: ₹${b.estimatedFare}` : ""}
+                      {b.baseServiceEstimate ? `Service Est.: ₹${b.baseServiceEstimate}` : b.estimatedFare ? `Est. Fare: ₹${b.estimatedFare}` : ""}
+                      {b.weatherSurcharge > 0 ? ` · Weather (${b.weatherCondition}): +₹${b.weatherSurcharge}` : b.weatherCondition ? ` · Weather: ${b.weatherCondition}` : ""}
+                      {b.estimatedFare && b.weatherSurcharge > 0 ? ` · Total Est.: ₹${b.estimatedFare}` : ""}
                       {b.estimatedMins ? ` · ETA: ~${b.estimatedMins} mins` : ""}
                       {b.repairProgress ? ` · ${b.repairProgress}` : ""}
                     </p>

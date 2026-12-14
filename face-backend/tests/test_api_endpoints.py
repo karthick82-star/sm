@@ -1,9 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 import pytest
 
 import commerce
 import main
+import operations
+from geohash_util import encode_geohash
 from tests.test_commerce import FakeDB
 
 
@@ -22,19 +24,25 @@ class _StubFirebaseSvc:
 
 @pytest.fixture
 def api_client(monkeypatch):
+    now = datetime.now(timezone.utc)
     db = FakeDB({
         "users/cust1": {"role": "customer", "name": "Ravi", "phone": "9000000002"},
         "users/mech1": {"role": "mechanic", "name": "JK Mech", "phone": "9000000001"},
         "users/mech2": {"role": "mechanic", "name": "Other Mech", "phone": "9000000003"},
         "users/admin1": {"role": "admin", "name": "Admin"},
-        "mechanics/mech1": {"name": "JK Mech", "approved": True, "available": True, "location": {"lat": 10.81, "lng": 78.68}},
-        "serviceZones/z1": {"name": "JK Palakarai", "lat": 10.8128, "lng": 78.6865, "radiusKm": 15.0, "baseFare": 150.0, "perKmRate": 15.0, "active": True},
+        "mechanics/mech1": {
+            "name": "JK Mech", "approved": True, "profileComplete": True, "faceVerified": True,
+            "isVerified": True, "isOnline": True, "isAvailable": True, "available": True,
+            "latitude": 10.791, "longitude": 78.705, "location": {"lat": 10.791, "lng": 78.705},
+            "geohash": encode_geohash(10.791, 78.705, 9), "lastLocationUpdate": now,
+            "serviceCategories": ["puncture", "battery"],
+        },
+        "serviceZones/z1": {"name": "Tiruchirappalli", "lat": 10.7905, "lng": 78.7047, "radiusKm": 15.0, "baseFare": 150.0, "perKmRate": 15.0, "active": True},
     })
     monkeypatch.setattr(main, "firebase_svc", _StubFirebaseSvc(db))
-    monkeypatch.setattr(commerce.fb_firestore, "SERVER_TIMESTAMP", "TS")
+    monkeypatch.setattr(commerce.fb_firestore, "SERVER_TIMESTAMP", now)
     monkeypatch.setattr(commerce.fb_firestore, "transactional", lambda fn: (lambda tx: fn(tx)))
-    import operations
-    monkeypatch.setattr(operations.fb_firestore, "SERVER_TIMESTAMP", "TS")
+    monkeypatch.setattr(operations.fb_firestore, "SERVER_TIMESTAMP", now)
     monkeypatch.delenv("RAZORPAY_KEY_ID", raising=False)
     monkeypatch.delenv("RAZORPAY_KEY_SECRET", raising=False)
     monkeypatch.setenv("RAZORPAY_MODE", "test")
@@ -62,13 +70,17 @@ def test_full_customer_mechanic_admin_api_workflow(api_client, monkeypatch):
     z_res = client.post("/api/admin/zones", json={"name": "Srirangam", "lat": 10.862, "lng": 78.693, "radiusKm": 10, "baseFare": 180, "perKmRate": 18}, headers={"Authorization": "Bearer admin1"})
     assert z_res.status_code == 200
 
+    # 2b. Nearby discovery & presence endpoints
+    nb = client.get("/api/mechanics/nearby?lat=10.7905&lng=78.7047&radiusKm=10&service=puncture", headers={"Authorization": "Bearer cust1"})
+    assert nb.status_code == 200 and len(nb.json()["mechanics"]) == 1
+
     # 3. Customer creates booking with fixed pin & damage photo
     bk = client.post("/api/bookings", json={
         "mechanicId": "mech1",
         "vehicle": "car",
         "service": "puncture",
-        "customerLocation": {"lat": 10.8128, "lng": 78.6865},
-        "customerAddress": "Palakarai Main Rd",
+        "customerLocation": {"lat": 10.7905, "lng": 78.7047},
+        "customerAddress": "Palakarai Main Rd, Trichy",
         "damagePhotos": ["data:image/jpeg;base64,AAAA"],
     }, headers={"Authorization": "Bearer cust1"})
     assert bk.status_code == 200

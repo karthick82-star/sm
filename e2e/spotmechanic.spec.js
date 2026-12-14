@@ -63,4 +63,28 @@ test.describe("SpotMechanic PWA, Auth UI, Route Guards & Responsive E2E Tests", 
     expect(overflow).toBe(false);
     await expect(page.getByRole("button", { name: "Login" })).toBeVisible();
   });
+
+  test("handles geolocation granted and denied contexts cleanly in browser", async ({ browser }) => {
+    const grantedCtx = await browser.newContext({
+      geolocation: { latitude: 10.7905, longitude: 78.7047 },
+      permissions: ["geolocation"],
+    });
+    const p1 = await grantedCtx.newPage();
+    await p1.goto("/login");
+    const coords = await p1.evaluate(() => new Promise((res) => {
+      navigator.geolocation.getCurrentPosition((pos) => res({ lat: pos.coords.latitude, lng: pos.coords.longitude }));
+    }));
+    expect(coords.lat).toBeCloseTo(10.7905, 3);
+    expect(coords.lng).toBeCloseTo(78.7047, 3);
+    await grantedCtx.close();
+
+    const deniedCtx = await browser.newContext({ permissions: [] });
+    const p2 = await deniedCtx.newPage();
+    await p2.goto("/login");
+    const deniedCode = await p2.evaluate(() => new Promise((res) => {
+      navigator.geolocation.getCurrentPosition(() => res(0), (err) => res(err.code), { timeout: 2000 });
+    }));
+    expect(deniedCode).toBeGreaterThan(0);
+    await deniedCtx.close();
+  });
 });

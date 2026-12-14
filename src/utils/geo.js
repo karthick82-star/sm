@@ -1,9 +1,12 @@
-export const SERVICE_CENTER = {
-  lat: 10.8128,
-  lng: 78.6865,
-  name: "JK Palakarai, Tiruchirappalli, TN",
+export const TRICHY_CENTER = {
+  lat: 10.7905,
+  lng: 78.7047,
+  name: "Tiruchirappalli (Trichy), TN",
 };
+export const SERVICE_CENTER = TRICHY_CENTER;
 export const SERVICE_RADIUS_KM = 15;
+export const SEARCH_RADII_KM = [5, 10, 15, 20];
+export const LOCATION_TTL_MS = 120_000;
 
 export const DEFAULT_ZONES = [
   {

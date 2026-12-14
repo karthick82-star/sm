@@ -391,12 +391,17 @@ def verify_service_otp(db, uid: str, booking_id: str, otp: str) -> dict:
 
     booking_ref = db.collection("bookings").document(booking_id)
     otp_ref = db.collection("orderOtps").document(booking_id)
+    mech_ref = db.collection("mechanics").document(uid)
+    wallet_ref = db.collection("wallets").document(uid)
     transaction = db.transaction()
 
     @fb_firestore.transactional
     def _txn(tx):
+        # Firestore requires ALL reads in a transaction before ANY write.
         snap = booking_ref.get(transaction=tx)
         otp_snap = otp_ref.get(transaction=tx)
+        mech_snap = mech_ref.get(transaction=tx)
+        wallet_snap = wallet_ref.get(transaction=tx)
         if not snap.exists:
             raise CommerceError(404, "Booking not found.")
         booking = snap.to_dict() or {}
@@ -428,8 +433,6 @@ def verify_service_otp(db, uid: str, booking_id: str, otp: str) -> dict:
         }
         # If already paid before OTP, settle commission now; otherwise customer pays post-service
         if booking.get("paymentStatus") == "paid" and not booking.get("settled"):
-            wallet_ref = db.collection("wallets").document(uid)
-            wallet_snap = wallet_ref.get(transaction=tx)
             wallet_current = wallet_snap.to_dict() if wallet_snap.exists else {}
             shares = split_commission(_money(booking.get("quote")))
             update_data.update({
@@ -453,6 +456,15 @@ def verify_service_otp(db, uid: str, booking_id: str, otp: str) -> dict:
 
         tx.update(booking_ref, update_data)
         tx.delete(db.collection("liveLocations").document(booking_id))
+        if mech_snap.exists:
+            mdata = mech_snap.to_dict() or {}
+            if mdata.get("currentBookingId") in (booking_id, None, ""):
+                still_online = bool(mdata.get("isOnline"))
+                tx.set(mech_ref, {
+                    "currentBookingId": None,
+                    "isAvailable": still_online,
+                    "available": still_online,
+                }, merge=True)
         return {"ok": True}
 
     result = _txn(transaction)

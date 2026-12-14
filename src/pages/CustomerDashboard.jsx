@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { collection, query, where, onSnapshot, updateDoc, doc, getDoc } from "firebase/firestore";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { collection, query, where, orderBy, startAt, endAt, onSnapshot, updateDoc, doc, getDoc } from "firebase/firestore";
 import { db } from "../firebase";
 import { useAuth } from "../AuthContext";
 import { apiPost } from "../utils/api";
@@ -10,7 +10,8 @@ import BookingExtras from "../components/BookingExtras";
 import BookingChat from "../components/BookingChat";
 import CustomerGarage from "../components/customer/CustomerGarage";
 import { useServices } from "../utils/services";
-import { DEFAULT_ZONES, distanceKm, estimateFare, findActiveZone, getRoute } from "../utils/geo";
+import { DEFAULT_ZONES, LOCATION_TTL_MS, SEARCH_RADII_KM, TRICHY_CENTER, distanceKm, estimateFare, findActiveZone, getRoute } from "../utils/geo";
+import { geohashQueryBounds } from "../utils/geohash";
 import { prepareBookingPhoto } from "../utils/photos";
 import { fmtDate } from "../components/admin/adminUtils";
 
@@ -22,9 +23,12 @@ export default function CustomerDashboard() {
   const [tab, setTab] = useState("Overview");
   const [me, setMe] = useState(null);
   const [fixedLoc, setFixedLoc] = useState(null);
+  const [recenterTarget, setRecenterTarget] = useState(null);
+  const [radiusKm, setRadiusKm] = useState(15);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [addrQuery, setAddrQuery] = useState(profile.savedAddress || "");
   const [geoErr, setGeoErr] = useState("");
-  const [mechs, setMechs] = useState([]);
+  const [mechsById, setMechsById] = useState({});
   const [zones, setZones] = useState(DEFAULT_ZONES);
   const [bookings, setBookings] = useState([]);
   const [payments, setPayments] = useState([]);
@@ -40,10 +44,14 @@ export default function CustomerDashboard() {
   const [photoBusy, setPhotoBusy] = useState(false);
   const [bookBusy, setBookBusy] = useState(false);
   const [sosBusy, setSosBusy] = useState(false);
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [pName, setPName] = useState(profile.name || "");
   const [pPhone, setPPhone] = useState(profile.phone || "");
   const [pAddr, setPAddr] = useState(profile.savedAddress || "");
+  const bookingCardRef = useRef(null);
   const services = useServices();
 
   useEffect(() => {
@@ -51,24 +59,72 @@ export default function CustomerDashboard() {
   }, [services]);
 
   useEffect(() => {
-    if (!navigator.geolocation) return setGeoErr("Geolocation not supported");
+    const id = setInterval(() => setNowTick(Date.now()), 15_000);
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!navigator.geolocation) return setGeoErr("Geolocation is not supported in this browser.");
+    navigator.geolocation.getCurrentPosition(
+      (p) => {
+        const loc = { lat: p.coords.latitude, lng: p.coords.longitude };
+        setMe(loc);
+        setGeoErr("");
+        setFixedLoc((prev) => prev || loc);
+        setRecenterTarget((prev) => prev || loc);
+      },
+      (e) => {
+        setGeoErr(
+          e.code === 1
+            ? "Location permission denied. Allow GPS in browser settings or click the Trichy map to place your pin."
+            : e.message || "Unable to fetch GPS location."
+        );
+      },
+      { enableHighAccuracy: true, timeout: 12000 }
+    );
     const id = navigator.geolocation.watchPosition(
       (p) => {
         const loc = { lat: p.coords.latitude, lng: p.coords.longitude };
         setMe(loc);
+        setGeoErr("");
         setFixedLoc((prev) => prev || loc);
       },
-      (e) => setGeoErr(e.message),
-      { enableHighAccuracy: true }
+      (e) => {
+        setGeoErr(
+          e.code === 1
+            ? "Location permission denied. Allow GPS in browser settings or click the Trichy map to place your pin."
+            : e.message
+        );
+      },
+      { enableHighAccuracy: true, maximumAge: 10000 }
     );
     return () => navigator.geolocation.clearWatch(id);
   }, []);
 
-  useEffect(() => onSnapshot(
-    query(collection(db, "mechanics"), where("approved", "==", true), where("available", "==", true)),
-    (s) => setMechs(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
-    (e) => setMsg(e.message)
-  ), []);
+  // Geohash-bounded real-time mechanic discovery (avoids downloading all mechanics on refresh)
+  const searchOrigin = fixedLoc || me || TRICHY_CENTER;
+  useEffect(() => {
+    const bounds = geohashQueryBounds(searchOrigin, radiusKm);
+    const snapshotsByBound = new Map();
+    const rebuild = () => {
+      const merged = {};
+      snapshotsByBound.forEach((docs) => {
+        docs.forEach((d) => { merged[d.id] = { id: d.id, ...d.data() }; });
+      });
+      setMechsById(merged);
+    };
+    const unsubs = bounds.map(([start, end], idx) =>
+      onSnapshot(
+        query(collection(db, "mechanics"), orderBy("geohash"), startAt(start), endAt(end)),
+        (s) => {
+          snapshotsByBound.set(idx, s.docs);
+          rebuild();
+        },
+        (e) => setMsg(e.message)
+      )
+    );
+    return () => unsubs.forEach((u) => u());
+  }, [searchOrigin.lat.toFixed(2), searchOrigin.lng.toFixed(2), radiusKm]);
 
   useEffect(() => onSnapshot(
     query(collection(db, "bookings"), where("customerId", "==", profile.id)),
@@ -104,16 +160,38 @@ export default function CustomerDashboard() {
 
   const nearby = useMemo(() => {
     const q = mechSearch.trim().toLowerCase();
-    const origin = fixedLoc || me;
-    return mechs
-      .filter((m) => (!m.services || m.services.includes(form.service)) && (!q || (m.name || "").toLowerCase().includes(q)))
-      .map((m) => ({
-        ...m,
-        distance: origin && m.location ? distanceKm(origin, m.location) : null,
-        inZone: m.location ? Boolean(findActiveZone(m.location, zones)) : true,
-      }))
-      .sort((a, b) => (a.distance ?? 1e9) - (b.distance ?? 1e9));
-  }, [mechs, fixedLoc, me, zones, form.service, mechSearch]);
+    const origin = fixedLoc || me || TRICHY_CENTER;
+    return Object.values(mechsById)
+      .filter((m) => {
+        if (m.isDemo) return false;
+        if (!m.approved) return false;
+        const verified = Boolean(m.isVerified || m.faceVerified || m.faceEnrolled);
+        if (!verified) return false;
+        const online = Boolean(m.isOnline ?? m.available);
+        const available = Boolean(m.isAvailable ?? m.available);
+        if (!online || !available || m.currentBookingId) return false;
+        const updatedMs = m.lastLocationUpdate?.toMillis?.() ?? (m.lastLocationUpdate?.seconds ? m.lastLocationUpdate.seconds * 1000 : null);
+        if (!updatedMs || nowTick - updatedMs > LOCATION_TTL_MS) return false;
+        const loc = m.location || (m.latitude && m.longitude ? { lat: m.latitude, lng: m.longitude } : null);
+        if (!loc?.lat || !loc?.lng) return false;
+        const cats = m.serviceCategories || m.services || [];
+        if (cats.length && !cats.includes(form.service)) return false;
+        if (q && !`${m.name || ""} ${m.shopName || m.shopAddress || ""}`.toLowerCase().includes(q)) return false;
+        return distanceKm(origin, loc) <= radiusKm;
+      })
+      .map((m) => {
+        const loc = m.location || { lat: m.latitude, lng: m.longitude };
+        const dist = distanceKm(origin, loc);
+        return {
+          ...m,
+          location: loc,
+          distance: dist,
+          etaMins: Math.max(2, Math.round((dist / 30) * 60)),
+          inZone: Boolean(findActiveZone(loc, zones)),
+        };
+      })
+      .sort((a, b) => a.distance - b.distance);
+  }, [mechsById, fixedLoc, me, zones, form.service, mechSearch, radiusKm, nowTick]);
 
   const selected = nearby.find((m) => m.id === sel);
   const fareEstimate = useMemo(
@@ -149,9 +227,39 @@ export default function CustomerDashboard() {
 
   useEffect(() => {
     setRoute(null);
+    if (activeAssigned && liveMechLoc && activeAssigned.customerLocation) {
+      getRoute(liveMechLoc, activeAssigned.customerLocation).then(setRoute).catch(() => {});
+      return;
+    }
     const origin = fixedLoc || me;
     if (origin && selected?.location) getRoute(origin, selected.location).then(setRoute).catch(() => {});
-  }, [sel, fixedLoc?.lat, fixedLoc?.lng, me?.lat?.toFixed(3), me?.lng?.toFixed(3), selected?.location?.lat]);
+  }, [activeAssigned?.id, liveMechLoc?.lat?.toFixed(4), liveMechLoc?.lng?.toFixed(4), sel, fixedLoc?.lat, fixedLoc?.lng, me?.lat?.toFixed(3), me?.lng?.toFixed(3), selected?.location?.lat]);
+
+  const centerOnMyLocation = () => {
+    if (me) {
+      setFixedLoc(me);
+      setRecenterTarget({ ...me, _t: Date.now() });
+      setMsg("Centered on your live GPS location.");
+      return;
+    }
+    if (!navigator.geolocation) return setGeoErr("Geolocation is not supported.");
+    navigator.geolocation.getCurrentPosition(
+      (p) => {
+        const loc = { lat: p.coords.latitude, lng: p.coords.longitude };
+        setMe(loc);
+        setFixedLoc(loc);
+        setRecenterTarget({ ...loc, _t: Date.now() });
+        setGeoErr("");
+      },
+      (e) => setGeoErr(e.message || "Enable GPS permission in your browser settings."),
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
+  const handleBookNowFromMap = (mechId) => {
+    setSel(mechId);
+    bookingCardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   const searchAddress = async () => {
     if (!addrQuery.trim()) return;
@@ -206,10 +314,18 @@ export default function CustomerDashboard() {
     setBookBusy(false);
   };
 
-  const cancelBooking = (id) =>
-    apiPost(`/api/bookings/${id}/status`, { status: "cancelled" })
-      .then(() => setMsg("Booking cancelled."))
-      .catch((e) => setMsg(e.message));
+  const cancelBooking = async (id) => {
+    const clean = cancelReason.trim();
+    if (clean.length < 3) return setMsg("Please enter a reason to cancel the order (at least 3 characters).");
+    setCancelBusy(true); setMsg("");
+    try {
+      await apiPost(`/api/bookings/${id}/status`, { status: "cancelled", reason: clean });
+      setCancelId(null);
+      setCancelReason("");
+      setMsg("Order cancelled.");
+    } catch (e) { setMsg(e.message); }
+    setCancelBusy(false);
+  };
 
   const handleSos = async () => {
     if (!activeAssigned) return;
@@ -310,10 +426,20 @@ export default function CustomerDashboard() {
         {tab === "Book & Track" && (
           <div className="grid2">
             <section className="card">
-              <h3>Fixed Service Location & Live Tracking</h3>
+              <div className="row" style={{ marginBottom: 8 }}>
+                <h3 style={{ margin: 0 }}>Live Trichy Map & Tracking</h3>
+                <select
+                  aria-label="Search radius"
+                  value={radiusKm}
+                  onChange={(e) => setRadiusKm(Number(e.target.value))}
+                  style={{ width: "auto", margin: 0 }}
+                >
+                  {SEARCH_RADII_KM.map((r) => <option key={r} value={r}>Within {r} km</option>)}
+                </select>
+              </div>
               <div className="actions" style={{ marginBottom: 8 }}>
                 <input
-                  placeholder="Search service address…"
+                  placeholder="Search Trichy address (e.g. Palakarai, Thillai Nagar)…"
                   value={addrQuery}
                   onChange={(e) => setAddrQuery(e.target.value)}
                   style={{ flex: 1, margin: 0 }}
@@ -321,16 +447,16 @@ export default function CustomerDashboard() {
                 <button className="btn ghost" type="button" onClick={searchAddress}>Find Address</button>
               </div>
               <small className="muted">
-                Tip: Click anywhere on the map to move your fixed service pin.
+                Blue pin = your location (drag or click map to move booking pin). Green = available mechanic, Orange = busy.
                 {fixedLoc && ` Pinned: ${fixedLoc.lat.toFixed(5)}, ${fixedLoc.lng.toFixed(5)}`}
-                {activeZone ? ` · Zone: ${activeZone.name}` : fixedLoc ? " · Outside configured zones (outstation estimate applies)" : ""}
+                {activeZone ? ` · Zone: ${activeZone.name}` : ""}
               </small>
               {activeAssigned && (
                 <div className="sos-banner" style={{ margin: "8px 0" }}>
                   <div className="row">
                     <span>
-                      <b>{liveMechLoc ? `Live Tracking Active: ${activeAssigned.mechanicName} is moving on the map` : `Assigned to ${activeAssigned.mechanicName} (awaiting GPS)`}</b>
-                      {activeAssigned.estimatedMins ? ` · ETA ~${activeAssigned.estimatedMins} mins` : ""}
+                      <b>{liveMechLoc ? `Live Tracking Active: ${activeAssigned.mechanicName} (${activeAssigned.status.replace("_", " ")})` : `Assigned to ${activeAssigned.mechanicName} (awaiting GPS)`}</b>
+                      {route ? ` · ${route.km.toFixed(1)} km · ~${route.mins} mins` : activeAssigned.estimatedMins ? ` · ETA ~${activeAssigned.estimatedMins} mins` : ""}
                     </span>
                     {!activeSos ? (
                       <button className="btn" style={{ background: "#dc2626" }} disabled={sosBusy} onClick={handleSos}>
@@ -345,38 +471,55 @@ export default function CustomerDashboard() {
                   <small>Admin alert only — shares your booking & location with Admin; does not call emergency services automatically.</small>
                 </div>
               )}
-              {geoErr && <p className="error">GPS note: {geoErr}. You can search your address or click the map to pin your exact location.</p>}
+              {geoErr && <p className="error">GPS note: {geoErr}</p>}
               <MapView
-                me={fixedLoc || me}
+                me={fixedLoc}
+                gpsLoc={me}
                 zones={zones}
+                searchRadiusKm={radiusKm}
+                recenterTarget={recenterTarget}
+                onMyLocation={centerOnMyLocation}
                 mechanics={
                   liveMechLoc && activeAssigned
-                    ? [{ id: activeAssigned.mechanicId, name: `${activeAssigned.mechanicName} (Assigned)`, location: liveMechLoc }]
+                    ? [{
+                        id: activeAssigned.mechanicId,
+                        name: activeAssigned.mechanicName,
+                        shopName: activeAssigned.status.replace("_", " ").toUpperCase(),
+                        location: liveMechLoc,
+                        isOnline: true,
+                        isBusy: true,
+                        distance: activeAssigned.customerLocation ? distanceKm(liveMechLoc, activeAssigned.customerLocation) : null,
+                        etaMins: route?.mins ?? activeAssigned.estimatedMins,
+                      }]
                     : nearby
                 }
                 selectedId={sel}
                 onSelect={setSel}
-                onPickLocation={setFixedLoc}
+                onBookNow={handleBookNowFromMap}
+                onPickLocation={(loc) => { setFixedLoc(loc); }}
                 route={route}
               />
-              {route && <p className="muted">Route: {route.km.toFixed(1)} km · ~{route.mins} min</p>}
+              {route && <p className="muted" style={{ marginTop: 6 }}>OSRM Route: {route.km.toFixed(1)} km · ~{route.mins} min</p>}
             </section>
 
-            <section className="card">
+            <section className="card" ref={bookingCardRef}>
               <h3>Book a service</h3>
-              <input placeholder="Search mechanic by name…" value={mechSearch} onChange={(e) => setMechSearch(e.target.value)} />
+              <input placeholder="Search mechanic or shop name…" value={mechSearch} onChange={(e) => setMechSearch(e.target.value)} />
               <div className="list">
-                {nearby.length === 0 && <p className="muted">No mechanics available right now.</p>}
+                {nearby.length === 0 && <p className="muted">No mechanics currently available nearby.</p>}
                 {nearby.map((m) => (
                   <div key={m.id} className={`row clickable ${sel === m.id ? "active" : ""}`} onClick={() => setSel(m.id)}>
-                    <b>
-                      {m.photoURL && <img className="thumb" src={m.photoURL} alt="" />}
-                      {m.name} {m.isDemo && <span className="badge">DEMO</span>}
-                      {m.ratingCount ? ` ★${m.ratingAvg.toFixed(1)}` : ""}
-                      {m.serviceLabel ? ` · ${m.serviceLabel}` : ""}
-                      {m.city ? ` (${m.city})` : ""}
-                    </b>
-                    <span>{m.distance != null ? `${m.distance.toFixed(1)} km` : "—"}</span>
+                    <span>
+                      <b>
+                        {m.photoURL && <img className="thumb" src={m.photoURL} alt="" />}
+                        {m.name}
+                        {m.ratingCount ? ` ★${m.ratingAvg.toFixed(1)}` : ""}
+                      </b>
+                      <div className="muted" style={{ fontSize: "0.78rem" }}>
+                        {m.shopName || m.shopAddress || "Trichy"} · <span style={{ color: "#16a34a", fontWeight: 700 }}>Online</span> · ~{m.etaMins} min
+                      </div>
+                    </span>
+                    <span>{m.distance.toFixed(1)} km</span>
                   </div>
                 ))}
               </div>
@@ -481,8 +624,48 @@ export default function CustomerDashboard() {
                     </div>
                   )}
                   <StatusTracker status={b.status} />
-                  {b.status === "pending" && (
-                    <button className="btn ghost" style={{ marginTop: 8 }} onClick={() => cancelBooking(b.id)}>Cancel Request</button>
+                  {b.status === "cancelled" && b.cancellationReason && (
+                    <p className="error" style={{ marginTop: 6 }}>
+                      Cancelled ({b.cancelledBy || "user"}): {b.cancellationReason}
+                    </p>
+                  )}
+                  {b.status === "rejected" && b.rejectionReason && (
+                    <p className="error" style={{ marginTop: 6 }}>Rejected: {b.rejectionReason}</p>
+                  )}
+                  {["pending", "accepted", "on_the_way", "arrived", "repairing"].includes(b.status) && (
+                    <div style={{ marginTop: 8 }}>
+                      {cancelId !== b.id ? (
+                        <button
+                          className="btn ghost"
+                          onClick={() => { setCancelId(b.id); setCancelReason(""); }}
+                        >
+                          Cancel Order
+                        </button>
+                      ) : (
+                        <div className="facecard">
+                          <b>Cancel Order — Reason Required</b>
+                          <div className="actions" style={{ marginTop: 6 }}>
+                            {["Changed my mind", "Found another mechanic", "Taking too long", "Wrong location"].map((r) => (
+                              <button key={r} type="button" className="chip" onClick={() => setCancelReason(r)}>{r}</button>
+                            ))}
+                          </div>
+                          <input
+                            placeholder="Enter reason for cancelling…"
+                            value={cancelReason}
+                            onChange={(e) => setCancelReason(e.target.value)}
+                            maxLength={250}
+                          />
+                          <div className="actions">
+                            <button className="btn" disabled={cancelBusy} onClick={() => cancelBooking(b.id)}>
+                              {cancelBusy ? "Cancelling…" : "Confirm Cancel"}
+                            </button>
+                            <button className="btn ghost" type="button" onClick={() => { setCancelId(null); setCancelReason(""); }}>
+                              Keep Order
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   )}
                   {b.isDemo ? (
                     <p className="muted">Demo mechanic booking (preview only — real payments disabled).</p>

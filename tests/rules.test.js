@@ -71,6 +71,8 @@ describe("mechanics", () => {
     await assertFails(updateDoc(doc(db, "mechanics/mech2"), { faceVerified: true }));
     await assertFails(updateDoc(doc(db, "mechanics/mech1"), { faceVerifiedAt: Timestamp.now() }));
     await assertFails(updateDoc(doc(as("mech1"), "mechanics/mech1"), { ratingAvg: 5 }));
+    await assertFails(updateDoc(doc(as("mech1"), "mechanics/mech1"), { isVerified: true }));
+    await assertFails(updateDoc(doc(as("mech1"), "mechanics/mech1"), { currentBookingId: "fake_bk" }));
   });
   it("registers unapproved only", async () => {
     const base = { name: "n", available: false, faceVerified: false };

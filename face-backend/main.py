@@ -33,13 +33,16 @@ from operations import (
     delete_service_zone,
     list_service_zones,
     mark_notifications_read,
+    query_nearby_mechanics,
     resolve_sos,
     save_fcm_token,
     set_booking_quote,
+    set_mechanic_presence,
     trigger_sos,
     update_booking_progress,
     update_booking_status,
     update_live_location,
+    update_mechanic_location,
     upsert_service_zone,
 )
 from face_engine import FaceEngine, FaceProcessingError
@@ -63,7 +66,6 @@ async def lifespan(_app: FastAPI):
     global face_engine, firebase_svc
     face_engine = FaceEngine()
     firebase_svc = FirebaseService()
-    firebase_svc.ensure_demo_mechanics()
     list_service_zones(firebase_svc.db)
     yield
 
@@ -339,6 +341,12 @@ class FcmTokenRequest(BaseModel):
     token: str
 
 
+class MechanicPresenceRequest(BaseModel):
+    online: bool
+    lat: float | None = None
+    lng: float | None = None
+
+
 def _uid(authorization: str | None) -> str:
     if firebase_svc is None:
         raise HTTPException(status_code=503, detail="Backend not initialized.")
@@ -530,3 +538,27 @@ def api_mark_notifications_read(body: MarkNotificationsRequest, authorization: s
 def api_save_fcm_token(body: FcmTokenRequest, authorization: str | None = Header(default=None)):
     uid = _uid(authorization)
     return _commerce(lambda: save_fcm_token(firebase_svc.db, uid, body.token))
+
+
+@app.post("/api/mechanic/presence")
+def api_mechanic_presence(body: MechanicPresenceRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: set_mechanic_presence(firebase_svc.db, uid, body.online, body.lat, body.lng))
+
+
+@app.post("/api/mechanic/location")
+def api_mechanic_location(body: LiveLocationRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: update_mechanic_location(firebase_svc.db, uid, body.lat, body.lng))
+
+
+@app.get("/api/mechanics/nearby")
+def api_nearby_mechanics(
+    lat: float,
+    lng: float,
+    radiusKm: float = 15.0,
+    service: str = "",
+    authorization: str | None = Header(default=None),
+):
+    _uid(authorization)
+    return _commerce(lambda: {"mechanics": query_nearby_mechanics(firebase_svc.db, lat, lng, radiusKm, service)})

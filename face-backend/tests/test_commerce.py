@@ -21,6 +21,8 @@ class _FakeRef:
         self.id = path.split("/")[-1]
 
     def get(self, transaction=None):
+        if transaction is not None and getattr(transaction, "wrote", False):
+            raise ValueError("Firestore read-after-write in transaction!")
         return _FakeSnap(self.id, self.store.get(self.path))
 
     def set(self, data, merge=False):
@@ -52,19 +54,31 @@ class _FakeCol:
     def where(self, field, op, val):
         return _FakeQuery(self.store, self.name, [(field, op, val)])
 
+    def order_by(self, field):
+        return _FakeQuery(self.store, self.name, [], order_field=field)
+
     def stream(self):
         prefix = f"{self.name}/"
         return [_FakeSnap(k.split("/", 1)[1], v) for k, v in list(self.store.items()) if isinstance(v, dict) and k.startswith(prefix)]
 
 
 class _FakeQuery:
-    def __init__(self, store, name, filters):
+    def __init__(self, store, name, filters, order_field=None, start_val=None, end_val=None):
         self.store = store
         self.name = name
         self.filters = filters
+        self.order_field = order_field
+        self.start_val = start_val
+        self.end_val = end_val
 
     def where(self, field, op, val):
-        return _FakeQuery(self.store, self.name, self.filters + [(field, op, val)])
+        return _FakeQuery(self.store, self.name, self.filters + [(field, op, val)], self.order_field, self.start_val, self.end_val)
+
+    def start_at(self, vals):
+        return _FakeQuery(self.store, self.name, self.filters, self.order_field, vals[0], self.end_val)
+
+    def end_at(self, vals):
+        return _FakeQuery(self.store, self.name, self.filters, self.order_field, self.start_val, vals[0])
 
     def limit(self, _n):
         return self
@@ -75,19 +89,34 @@ class _FakeQuery:
         for k, v in list(self.store.items()):
             if not isinstance(v, dict) or not k.startswith(prefix):
                 continue
-            if all(op == "==" and v.get(f) == val for f, op, val in self.filters):
-                out.append(_FakeSnap(k.split("/", 1)[1], v))
+            if not all(op == "==" and v.get(f) == val for f, op, val in self.filters):
+                continue
+            if self.order_field:
+                val = v.get(self.order_field)
+                if val is None:
+                    continue
+                if self.start_val is not None and val < self.start_val:
+                    continue
+                if self.end_val is not None and val > self.end_val:
+                    continue
+            out.append(_FakeSnap(k.split("/", 1)[1], v))
         return out
 
 
 class _FakeTx:
+    def __init__(self):
+        self.wrote = False
+
     def set(self, ref, data, merge=False):
+        self.wrote = True
         ref.set(data, merge=merge)
 
     def update(self, ref, data):
+        self.wrote = True
         ref.update(data)
 
     def delete(self, ref):
+        self.wrote = True
         ref.delete()
 
 

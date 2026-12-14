@@ -9,7 +9,7 @@ import MechanicProfile from "../components/MechanicProfile";
 import MechanicWallet from "../components/mechanic/MechanicWallet";
 import BookingChat from "../components/BookingChat";
 import { BarChart } from "../components/Charts";
-import { DEFAULT_ZONES, STATUS_FLOW, STATUS_LABEL, distanceKm, isInsideServiceArea } from "../utils/geo";
+import { DEFAULT_ZONES, STATUS_FLOW, STATUS_LABEL, distanceKm, getRoute, isInsideServiceArea } from "../utils/geo";
 import { apiPost } from "../utils/api";
 import { prepareBookingPhoto } from "../utils/photos";
 import { dkey, downloadCsv, fmtDate, inRange } from "../components/admin/adminUtils";
@@ -26,28 +26,33 @@ export default function MechanicDashboard() {
   const [payments, setPayments] = useState([]);
   const [reviews, setReviews] = useState([]);
   const [me, setMe] = useState(null);
+  const [mechRoute, setMechRoute] = useState(null);
+  const [presenceBusy, setPresenceBusy] = useState(false);
   const [gpsErr, setGpsErr] = useState("");
   const [err, setErr] = useState("");
   const [jobFilter, setJobFilter] = useState("all");
   const [rejectId, setRejectId] = useState(null);
   const [rejectReason, setRejectReason] = useState("");
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
   const [etaMap, setEtaMap] = useState({});
   const [progMap, setProgMap] = useState({});
   const [otpMap, setOtpMap] = useState({});
   const [otpBusy, setOtpBusy] = useState(false);
+  const [otpErrMap, setOtpErrMap] = useState({});
   const [photoBusyId, setPhotoBusyId] = useState(null);
   const [earnPeriod, setEarnPeriod] = useState("monthly");
   const lastGpsPushRef = useRef(0);
 
   useEffect(() => {
-    apiPost("/api/wallet/ensure").catch(() => {});
+    apiPost("/api/wallet/ensure").catch(() => { });
   }, [profile.id]);
 
   useEffect(() => onSnapshot(doc(db, "mechanics", profile.id), (s) => setM({ id: s.id, ...s.data() })), [profile.id]);
-  useEffect(() => onSnapshot(doc(db, "wallets", profile.id), (s) => setWallet(s.exists() ? s.data() : null), () => {}), [profile.id]);
+  useEffect(() => onSnapshot(doc(db, "wallets", profile.id), (s) => setWallet(s.exists() ? s.data() : null), () => { }), [profile.id]);
   useEffect(() => onSnapshot(collection(db, "serviceZones"), (s) => {
     if (!s.empty) setZones(s.docs.map((d) => ({ id: d.id, ...d.data() })));
-  }, () => {}), []);
+  }, () => { }), []);
   useEffect(() => onSnapshot(
     query(collection(db, "bookings"), where("mechanicId", "==", profile.id)),
     (s) => setBookings(s.docs.map((d) => ({ id: d.id, ...d.data() }))
@@ -62,55 +67,114 @@ export default function MechanicDashboard() {
     (s) => setReviews(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
     () => { }), [profile.id]);
 
-  // Push throttled live GPS (every 6s) only while mechanic is online/available and has active jobs
+  // Push real-time GPS every ~7s only while mechanic is explicitly Online
+  const isOnline = Boolean(m?.isOnline ?? m?.available);
   useEffect(() => {
-    if (!m?.available) return;
+    if (!isOnline) return;
     if (!navigator.geolocation) {
       setGpsErr("Geolocation is not supported by this browser.");
       return;
     }
     setGpsErr("");
-    const activeJobs = bookings.filter((b) => ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status));
+    let latest = null;
+    const pushLoc = async (loc) => {
+      if (!loc) return;
+      const now = Date.now();
+      if (now - lastGpsPushRef.current < 5500) return;
+      lastGpsPushRef.current = now;
+      try {
+        await apiPost("/api/mechanic/location", loc);
+      } catch (e) { setGpsErr(e.message); }
+    };
     const id = navigator.geolocation.watchPosition(
-      async (p) => {
+      (p) => {
         const loc = { lat: p.coords.latitude, lng: p.coords.longitude };
+        latest = loc;
         setMe(loc);
         setGpsErr("");
-        const now = Date.now();
-        if (now - lastGpsPushRef.current < 6000) return;
-        lastGpsPushRef.current = now;
-        try {
-          if (activeJobs.length > 0) {
-            await Promise.all(activeJobs.map((b) => apiPost(`/api/bookings/${b.id}/location`, loc).catch(() => {})));
-          } else {
-            await updateDoc(doc(db, "mechanics", profile.id), { location: loc });
-          }
-        } catch (e) { setGpsErr(e.message); }
+        pushLoc(loc);
       },
       (e) => {
         setGpsErr(
           e.code === 1
-            ? "GPS permission denied. Enable location access in browser settings to share live tracking."
+            ? "GPS permission denied. Enable location access in browser settings to stay online."
             : e.message || "Location service unavailable."
         );
       },
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
     );
-    return () => navigator.geolocation.clearWatch(id);
-  }, [profile.id, m?.available, bookings]);
+    const timer = setInterval(() => {
+      if (latest) pushLoc(latest);
+    }, 7000);
+    return () => {
+      navigator.geolocation.clearWatch(id);
+      clearInterval(timer);
+    };
+  }, [profile.id, isOnline]);
+
+  // Draw OSRM route to active customer on Live Map tab
+  const activeJobForMap = bookings.find((b) => ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status) && b.customerLocation);
+  useEffect(() => {
+    setMechRoute(null);
+    const origin = me || m?.location;
+    if (origin && activeJobForMap?.customerLocation) {
+      getRoute(origin, activeJobForMap.customerLocation).then(setMechRoute).catch(() => {});
+    }
+  }, [activeJobForMap?.id, me?.lat?.toFixed(3), me?.lng?.toFixed(3)]);
 
   const verifyOtp = async (bookingId) => {
     const otp = (otpMap[bookingId] || "").trim();
-    if (otp.length !== 6) return setErr("Enter the 6-digit customer OTP.");
-    setErr(""); setOtpBusy(true);
+    if (otp.length !== 6) {
+      setOtpErrMap((p) => ({ ...p, [bookingId]: "Enter the 6-digit customer OTP." }));
+      return setErr("Enter the 6-digit customer OTP.");
+    }
+    setErr("");
+    setOtpErrMap((p) => ({ ...p, [bookingId]: "" }));
+    setOtpBusy(true);
     try {
       await apiPost("/api/orders/verify-otp", { bookingId, otp });
       setOtpMap((prev) => ({ ...prev, [bookingId]: "" }));
-    } catch (e) { setErr(e.message); }
+    } catch (e) {
+      setErr(e.message);
+      setOtpErrMap((p) => ({ ...p, [bookingId]: e.message }));
+    }
     setOtpBusy(false);
   };
 
-  const toggle = () => updateDoc(doc(db, "mechanics", profile.id), { available: !m.available }).catch((e) => setErr(e.message));
+  const toggle = () => {
+    setErr(""); setGpsErr("");
+    if (isOnline) {
+      setPresenceBusy(true);
+      apiPost("/api/mechanic/presence", { online: false })
+        .catch((e) => setErr(e.message))
+        .finally(() => setPresenceBusy(false));
+      return;
+    }
+    if (!navigator.geolocation) {
+      setGpsErr("Geolocation is required to go online.");
+      return;
+    }
+    setPresenceBusy(true);
+    navigator.geolocation.getCurrentPosition(
+      async (p) => {
+        const loc = { lat: p.coords.latitude, lng: p.coords.longitude };
+        setMe(loc);
+        try {
+          await apiPost("/api/mechanic/presence", { online: true, lat: loc.lat, lng: loc.lng });
+        } catch (e) { setErr(e.message); }
+        setPresenceBusy(false);
+      },
+      (e) => {
+        setGpsErr(
+          e.code === 1
+            ? "GPS permission denied. Allow location access to enable Online Mode."
+            : e.message || "Unable to fetch GPS location."
+        );
+        setPresenceBusy(false);
+      },
+      { enableHighAccuracy: true, timeout: 12000 }
+    );
+  };
   const setStatus = (b, status, reason = "") =>
     apiPost(`/api/bookings/${b.id}/status`, { status, reason }).catch((e) => setErr(e.message));
   const saveProgress = (b) =>
@@ -195,9 +259,11 @@ export default function MechanicDashboard() {
             </small>
           </div>
           <div className="actions" style={{ marginTop: 0 }}>
-            <span className={`badge ${m.available ? "ok" : ""}`}>{m.available ? "Online" : "Offline"}</span>
-            <button className="btn" disabled={!m.available && !canGo} onClick={toggle}>
-              {m.available ? "Go offline" : "Go available"}
+            <span className={`badge ${!isOnline ? "" : (m.currentBookingId || activeCount > 0) ? "warn" : "ok"}`}>
+              {!isOnline ? "OFFLINE" : (m.currentBookingId || activeCount > 0) ? "ONLINE AND BUSY" : "ONLINE AND AVAILABLE"}
+            </span>
+            <button className="btn" disabled={presenceBusy || (!isOnline && !canGo)} onClick={toggle}>
+              {presenceBusy ? "Updating…" : isOnline ? "Go Offline" : "Go Online"}
             </button>
           </div>
         </div>
@@ -262,6 +328,9 @@ export default function MechanicDashboard() {
                     </p>
                   )}
                   {b.rejectionReason && <p className="error">Rejected: {b.rejectionReason}</p>}
+                  {b.status === "cancelled" && b.cancellationReason && (
+                    <p className="error">Cancelled ({b.cancelledBy || "user"}): {b.cancellationReason}</p>
+                  )}
                   {(b.damagePhotos?.length > 0 || b.beforePhotos?.length > 0 || b.afterPhotos?.length > 0) && (
                     <div className="photo-grid">
                       {(b.damagePhotos || []).map((u, i) => <img key={`d-${i}`} className="photo-thumb" src={u} alt="Customer issue" title="Customer issue photo" />)}
@@ -325,7 +394,45 @@ export default function MechanicDashboard() {
                         Mark {STATUS_LABEL[next(b.status)]}
                       </button>
                     )}
+                    {["accepted", "on_the_way", "arrived", "repairing"].includes(b.status) && (
+                      <button className="btn ghost" onClick={() => { setCancelId(cancelId === b.id ? null : b.id); setCancelReason(""); }}>
+                        Cancel Order
+                      </button>
+                    )}
                   </div>
+
+                  {cancelId === b.id && (
+                    <div className="facecard" style={{ marginTop: 8 }}>
+                      <b>Cancel Order — Reason Required</b>
+                      <div className="actions" style={{ marginTop: 6 }}>
+                        {["Vehicle issue beyond tools", "Customer unreachable", "Emergency / unavailable"].map((r) => (
+                          <button key={r} type="button" className="chip" onClick={() => setCancelReason(r)}>{r}</button>
+                        ))}
+                      </div>
+                      <input
+                        placeholder="Enter reason for cancelling…"
+                        value={cancelReason}
+                        onChange={(e) => setCancelReason(e.target.value)}
+                        maxLength={250}
+                      />
+                      <div className="actions">
+                        <button
+                          className="btn"
+                          onClick={() => {
+                            if (cancelReason.trim().length < 3) return setErr("Please enter a cancellation reason (at least 3 characters).");
+                            setStatus(b, "cancelled", cancelReason.trim());
+                            setCancelId(null);
+                            setCancelReason("");
+                          }}
+                        >
+                          Confirm Cancel
+                        </button>
+                        <button className="btn ghost" type="button" onClick={() => { setCancelId(null); setCancelReason(""); }}>
+                          Keep Job
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {["arrived", "repairing"].includes(b.status) && (
                     <div className="facecard" style={{ marginTop: 8 }}>
@@ -342,6 +449,7 @@ export default function MechanicDashboard() {
                           {otpBusy ? "Verifying…" : "Verify OTP & Complete"}
                         </button>
                       </div>
+                      {otpErrMap[b.id] && <p className="error" style={{ marginTop: 6 }}>{otpErrMap[b.id]}</p>}
                     </div>
                   )}
 
@@ -374,20 +482,23 @@ export default function MechanicDashboard() {
         )}
 
         {tab === "Live Map" && (() => {
-          const activeJob = bookings.find((b) => ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status) && b.customerLocation);
+          const activeJob = activeJobForMap;
           return (
             <div className="card">
               <div className="row" style={{ marginBottom: 8 }}>
                 <h3>Live GPS Location</h3>
                 <span className="muted">
-                  {m.available ? "Sharing live location with assigned customer" : "Go available to share live GPS"}
+                  {isOnline ? "Sharing live GPS location every ~7s" : "Go Online to share live GPS"}
                   {activeJob ? ` · Destination: ${activeJob.customerName}` : ""}
+                  {mechRoute ? ` (${mechRoute.km.toFixed(1)} km · ~${mechRoute.mins} mins)` : ""}
                 </span>
               </div>
               <MapView
                 me={me || m.location}
+                meIconType="mechanic"
                 zones={zones}
-                mechanics={activeJob ? [{ id: activeJob.id, name: `${activeJob.customerName} (Service Pin)`, location: activeJob.customerLocation }] : []}
+                mechanics={activeJob ? [{ id: activeJob.id, name: `${activeJob.customerName} (Service Pin)`, location: activeJob.customerLocation, isCustomer: true }] : []}
+                route={mechRoute}
                 height={420}
               />
             </div>

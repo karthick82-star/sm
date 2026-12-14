@@ -83,9 +83,22 @@ export function AuthProvider({ children }) {
     await setDoc(doc(db, "users", uid), { name, email, phone, role, createdAt: serverTimestamp() });
     if (role === "mechanic") {
       await setDoc(doc(db, "mechanics", uid), {
-        name, approved: false, profileComplete: false, available: false, faceVerified: false, faceEnrolled: false,
+        mechanicId: uid,
+        name,
+        approved: false,
+        profileComplete: false,
+        available: false,
+        isOnline: false,
+        isAvailable: false,
+        isVerified: false,
+        faceVerified: false,
+        faceEnrolled: false,
+        currentBookingId: null,
+        serviceArea: "Tiruchirappalli, TN",
         services: ["puncture", "battery", "engine", "repair", "towing"],
-        location: null, createdAt: serverTimestamp(),
+        serviceCategories: ["puncture", "battery", "engine", "repair", "towing"],
+        location: null,
+        createdAt: serverTimestamp(),
       });
       apiPost("/api/wallet/ensure").catch(() => {});
     }

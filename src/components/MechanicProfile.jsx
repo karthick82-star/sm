@@ -6,6 +6,7 @@ import { useServices } from "../utils/services";
 export default function MechanicProfile({ m }) {
   const services = useServices();
   const [f, setF] = useState({
+    shopName: m.shopName || "",
     experienceYears: m.experienceYears ?? "", shopAddress: m.shopAddress || "",
     bio: m.bio || "", services: m.services || [],
   });
@@ -24,8 +25,9 @@ export default function MechanicProfile({ m }) {
     setBusy(true); setMsg("");
     try {
       await updateDoc(doc(db, "mechanics", m.id), {
+        shopName: f.shopName.trim().slice(0, 120) || f.shopAddress.trim(),
         experienceYears: yrs, shopAddress: f.shopAddress.trim(), bio: f.bio.trim().slice(0, 300),
-        services: f.services, profileComplete: true,
+        services: f.services, serviceCategories: f.services, profileComplete: true,
       });
       setMsg("Profile saved ✓");
     } catch (e) { setMsg(e.message); }
@@ -36,6 +38,8 @@ export default function MechanicProfile({ m }) {
     <div className="facecard">
       <div className="row"><b>My profile</b>
         <span className={`badge ${m.profileComplete ? "ok" : "warn"}`}>{m.profileComplete ? "Complete" : "Incomplete"}</span></div>
+      <input placeholder="Shop / Garage name" value={f.shopName} maxLength={120}
+        onChange={(e) => setF({ ...f, shopName: e.target.value })} />
       <input type="number" min="0" max="60" placeholder="Years of experience" value={f.experienceYears}
         onChange={(e) => setF({ ...f, experienceYears: e.target.value })} />
       <input placeholder="Shop / base address" value={f.shopAddress} maxLength={200}

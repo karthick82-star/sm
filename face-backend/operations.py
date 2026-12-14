@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import math
 from typing import Any
 
@@ -16,13 +17,16 @@ from commerce import (
     notify_user,
     require_role,
 )
+from geohash_util import encode_geohash, geohash_query_bounds
+
+LOCATION_TTL_SECONDS = 120
 
 DEFAULT_ZONES = [
     {
         "id": "trichy-jk-palakarai",
-        "name": "JK Palakarai, Tiruchirappalli, TN",
-        "lat": 10.8128,
-        "lng": 78.6865,
+        "name": "Tiruchirappalli (Trichy), TN",
+        "lat": 10.7905,
+        "lng": 78.7047,
         "radiusKm": 15.0,
         "baseFare": 150.0,
         "perKmRate": 15.0,
@@ -198,8 +202,15 @@ def create_booking(db, uid: str, payload: dict) -> dict:
     if not mech_snap.exists:
         raise CommerceError(404, "Selected mechanic not found.")
     mech = mech_snap.to_dict() or {}
-    if not mech.get("approved") or not mech.get("available"):
-        raise CommerceError(400, "Selected mechanic is currently unavailable.")
+    if mech.get("isDemo"):
+        raise CommerceError(400, "Sample demo profiles cannot be booked; select a registered mechanic.")
+    is_verified = bool(mech.get("isVerified") or (mech.get("approved") and (mech.get("faceVerified") or mech.get("faceEnrolled"))))
+    is_online = bool(mech.get("isOnline") if "isOnline" in mech else mech.get("available"))
+    is_busy = bool(mech.get("currentBookingId"))
+    if not mech.get("approved") or not is_verified or not is_online or not bool(mech.get("isAvailable", mech.get("available"))) or is_busy:
+        raise CommerceError(400, "Selected mechanic is currently offline, unverified, or busy.")
+    if not _is_location_fresh(mech):
+        raise CommerceError(400, "Selected mechanic's GPS location has expired. Pick another available mechanic.")
 
     # Prevent duplicate pending booking for the same mechanic
     pending_existing = list(
@@ -274,34 +285,65 @@ def update_booking_status(db, uid: str, booking_id: str, new_status: str, reason
     booking = snap.to_dict() or {}
     current = booking.get("status")
 
-    if current == "completed":
-        raise CommerceError(409, "Completed bookings cannot change status.")
+    if current in ("completed", "cancelled", "rejected"):
+        raise CommerceError(409, f"Booking is already {current} and cannot change status.")
     if new_status == "completed":
         raise CommerceError(400, "Bookings must be completed via 6-digit OTP verification.")
 
+    cancellable = ("pending", "accepted", "on_the_way", "arrived", "repairing")
     if role == "customer":
         if booking.get("customerId") != uid:
             raise CommerceError(403, "Not your booking.")
-        if not (current == "pending" and new_status == "cancelled"):
-            raise CommerceError(403, "Customers can only cancel pending requests.")
+        if not (current in cancellable and new_status == "cancelled"):
+            raise CommerceError(403, "Customers can only cancel active or pending bookings.")
     elif role == "mechanic":
         if booking.get("mechanicId") != uid:
             raise CommerceError(403, "Not your assigned job.")
-        if (current, new_status) not in STATUS_TRANSITIONS:
+        if new_status == "cancelled":
+            if current not in ACTIVE_STATUSES:
+                raise CommerceError(400, "Only accepted/active jobs can be cancelled (use Reject for pending requests).")
+        elif (current, new_status) not in STATUS_TRANSITIONS:
             raise CommerceError(400, f"Invalid status transition from {current} to {new_status}.")
     elif role == "admin":
         if new_status not in ("cancelled", "rejected", "pending", "accepted", "on_the_way", "arrived", "repairing"):
             raise CommerceError(400, "Invalid booking status.")
+
+    clean_reason = (reason or "").strip()[:250]
+    if new_status == "cancelled" and len(clean_reason) < 3:
+        raise CommerceError(400, "Please provide a cancellation reason (at least 3 characters).")
 
     updates: dict[str, Any] = {"status": new_status, "updatedAt": fb_firestore.SERVER_TIMESTAMP}
     if new_status == "accepted" and role in ("mechanic", "admin"):
         mech_user = db.collection("users").document(booking.get("mechanicId", "")).get()
         mech_phone = (mech_user.to_dict() or {}).get("phone", "") if mech_user.exists else ""
         updates["mechanicPhone"] = mech_phone
-    if new_status == "rejected" and reason.strip():
-        updates["rejectionReason"] = reason.strip()[:200]
+    if new_status == "rejected" and clean_reason:
+        updates["rejectionReason"] = clean_reason[:200]
+    if new_status == "cancelled":
+        updates["cancellationReason"] = clean_reason
+        updates["cancelledBy"] = role
+        updates["cancelledAt"] = fb_firestore.SERVER_TIMESTAMP
 
     booking_ref.update(updates)
+
+    mech_id = booking.get("mechanicId", "")
+    if mech_id:
+        mech_ref = db.collection("mechanics").document(mech_id)
+        mech_snap = mech_ref.get()
+        mdata = mech_snap.to_dict() if mech_snap.exists else {}
+        if new_status == "accepted":
+            mech_ref.set({
+                "currentBookingId": booking_id,
+                "isAvailable": False,
+                "available": False,
+            }, merge=True)
+        elif new_status in ("cancelled", "rejected") and mdata.get("currentBookingId") in (booking_id, None, ""):
+            still_online = bool(mdata.get("isOnline"))
+            mech_ref.set({
+                "currentBookingId": None,
+                "isAvailable": still_online,
+                "available": still_online,
+            }, merge=True)
 
     if new_status in ("cancelled", "rejected"):
         db.collection("liveLocations").document(booking_id).delete()
@@ -314,9 +356,15 @@ def update_booking_status(db, uid: str, booking_id: str, new_status: str, reason
 
     if new_status in STATUS_TITLES:
         title, verb = STATUS_TITLES[new_status]
-        target = booking.get("mechanicId") if new_status == "cancelled" else booking.get("customerId")
-        actor = booking.get("customerName") if new_status == "cancelled" else booking.get("mechanicName", "Mechanic")
-        notify_user(db, target or "", title, f"{actor} {verb}", kind=f"booking_{new_status}", booking_id=booking_id)
+        if new_status == "cancelled":
+            target = booking.get("mechanicId") if role == "customer" else booking.get("customerId")
+            actor = booking.get("customerName") if role == "customer" else booking.get("mechanicName", "Mechanic")
+            body = f"{actor} {verb} Reason: {clean_reason}"
+        else:
+            target = booking.get("customerId")
+            actor = booking.get("mechanicName", "Mechanic")
+            body = f"{actor} {verb}"
+        notify_user(db, target or "", title, body, kind=f"booking_{new_status}", booking_id=booking_id)
 
     return {"id": booking_id, "status": new_status}
 
@@ -421,7 +469,14 @@ def update_live_location(db, uid: str, booking_id: str, lat: float, lng: float) 
         eta_mins = max(1, round((km / 30.0) * 60))
 
     now = fb_firestore.SERVER_TIMESTAMP
-    db.collection("mechanics").document(uid).set({"location": {"lat": lat, "lng": lng}}, merge=True)
+    geohash = encode_geohash(lat, lng, 9)
+    db.collection("mechanics").document(uid).set({
+        "location": {"lat": lat, "lng": lng},
+        "latitude": lat,
+        "longitude": lng,
+        "geohash": geohash,
+        "lastLocationUpdate": now,
+    }, merge=True)
     db.collection("liveLocations").document(booking_id).set({
         "mechanicId": uid,
         "customerId": b.get("customerId"),
@@ -434,6 +489,172 @@ def update_live_location(db, uid: str, booking_id: str, lat: float, lng: float) 
     if eta_mins:
         ref.update({"estimatedMins": eta_mins})
     return {"active": True, "estimatedMins": eta_mins}
+
+
+def _ts_seconds(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    if hasattr(val, "timestamp"):
+        return float(val.timestamp())
+    if isinstance(val, dict) and "seconds" in val:
+        return float(val["seconds"])
+    return None
+
+
+def _is_location_fresh(mech: dict, now_sec: float | None = None, ttl: int = LOCATION_TTL_SECONDS) -> bool:
+    ts = _ts_seconds(mech.get("lastLocationUpdate"))
+    if ts is None:
+        return False
+    cur = now_sec if now_sec is not None else datetime.now(timezone.utc).timestamp()
+    return (cur - ts) <= ttl
+
+
+def set_mechanic_presence(db, uid: str, online: bool, lat: float | None = None, lng: float | None = None) -> dict:
+    require_role(db, uid, {"mechanic"})
+    mech_ref = db.collection("mechanics").document(uid)
+    snap = mech_ref.get()
+    if not snap.exists:
+        raise CommerceError(404, "Mechanic profile not found.")
+    mech = snap.to_dict() or {}
+    now = fb_firestore.SERVER_TIMESTAMP
+
+    if not online:
+        mech_ref.set({
+            "mechanicId": uid,
+            "isOnline": False,
+            "isAvailable": False,
+            "available": False,
+            "lastOnlineUpdate": now,
+        }, merge=True)
+        return {"isOnline": False, "isAvailable": False}
+
+    if not mech.get("approved") or not mech.get("profileComplete"):
+        raise CommerceError(403, "Complete your profile and wait for Admin approval before going online.")
+    fresh_face = (_ts_seconds(mech.get("faceVerifiedAt")) or 0) > (datetime.now(timezone.utc).timestamp() - 12 * 3600)
+    if not (mech.get("faceVerified") or (mech.get("faceEnrolled") and fresh_face)):
+        raise CommerceError(403, "Face verification is required before going online.")
+
+    if lat is None or lng is None:
+        raise CommerceError(400, "Live GPS coordinates are required to go online.")
+    vlat, vlng = _validate_coords({"lat": lat, "lng": lng})
+    busy = bool(mech.get("currentBookingId"))
+    geohash = encode_geohash(vlat, vlng, 9)
+    zones = list_service_zones(db)
+    zone = match_active_zone(zones, vlat, vlng)
+
+    mech_ref.set({
+        "mechanicId": uid,
+        "name": mech.get("name") or "",
+        "shopName": mech.get("shopName") or mech.get("shopAddress") or "",
+        "profileImage": mech.get("photoURL") or mech.get("profileImage") or "",
+        "serviceCategories": mech.get("services") or mech.get("serviceCategories") or [],
+        "serviceArea": zone["name"] if zone else (mech.get("serviceArea") or "Tiruchirappalli, TN"),
+        "latitude": vlat,
+        "longitude": vlng,
+        "location": {"lat": vlat, "lng": vlng},
+        "geohash": geohash,
+        "isOnline": True,
+        "isAvailable": not busy,
+        "available": not busy,
+        "isVerified": True,
+        "lastLocationUpdate": now,
+        "lastOnlineUpdate": now,
+    }, merge=True)
+    return {"isOnline": True, "isAvailable": not busy, "geohash": geohash}
+
+
+def update_mechanic_location(db, uid: str, lat: float, lng: float) -> dict:
+    require_role(db, uid, {"mechanic"})
+    vlat, vlng = _validate_coords({"lat": lat, "lng": lng})
+    mech_ref = db.collection("mechanics").document(uid)
+    snap = mech_ref.get()
+    if not snap.exists:
+        raise CommerceError(404, "Mechanic profile not found.")
+    mech = snap.to_dict() or {}
+    if not mech.get("isOnline") and not mech.get("available"):
+        raise CommerceError(409, "Go Online before sharing GPS location.")
+
+    now = fb_firestore.SERVER_TIMESTAMP
+    geohash = encode_geohash(vlat, vlng, 9)
+    mech_ref.set({
+        "latitude": vlat,
+        "longitude": vlng,
+        "location": {"lat": vlat, "lng": vlng},
+        "geohash": geohash,
+        "lastLocationUpdate": now,
+    }, merge=True)
+
+    active_id = mech.get("currentBookingId")
+    if active_id:
+        update_live_location(db, uid, active_id, vlat, vlng)
+    return {"updated": True, "geohash": geohash, "activeBookingId": active_id}
+
+
+def query_nearby_mechanics(db, lat: float, lng: float, radius_km: float = 15.0, service: str = "", now_sec: float | None = None) -> list[dict[str, Any]]:
+    vlat, vlng = _validate_coords({"lat": lat, "lng": lng})
+    rad = max(1.0, min(50.0, float(radius_km or 15.0)))
+    bounds = geohash_query_bounds(vlat, vlng, rad)
+    col = db.collection("mechanics")
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for start, end in bounds:
+        for snap in col.order_by("geohash").start_at([start]).end_at([end]).stream():
+            by_id[snap.id] = {"id": snap.id, **(snap.to_dict() or {})}
+
+    cur_sec = now_sec if now_sec is not None else datetime.now(timezone.utc).timestamp()
+    results: list[dict[str, Any]] = []
+    for mid, m in by_id.items():
+        if m.get("isDemo"):
+            continue
+        if not m.get("approved"):
+            continue
+        is_verified = bool(m.get("isVerified") or m.get("faceVerified") or m.get("faceEnrolled"))
+        if not is_verified:
+            continue
+        if not (m.get("isOnline") and m.get("isAvailable")) or m.get("currentBookingId"):
+            continue
+        if not _is_location_fresh(m, now_sec=cur_sec):
+            continue
+        mlat = m.get("latitude") if m.get("latitude") is not None else (m.get("location") or {}).get("lat")
+        mlng = m.get("longitude") if m.get("longitude") is not None else (m.get("location") or {}).get("lng")
+        if mlat is None or mlng is None:
+            continue
+        dist = haversine_km(vlat, vlng, float(mlat), float(mlng))
+        if dist > rad:
+            continue
+        cats = m.get("serviceCategories") or m.get("services") or []
+        if service and cats and service not in cats:
+            continue
+        eta = max(2, round((dist / 30.0) * 60))
+        results.append({
+            "id": mid,
+            "mechanicId": mid,
+            "name": m.get("name") or "Mechanic",
+            "shopName": m.get("shopName") or m.get("shopAddress") or "Trichy Service Shop",
+            "profileImage": m.get("profileImage") or m.get("photoURL") or "",
+            "photoURL": m.get("photoURL") or m.get("profileImage") or "",
+            "latitude": float(mlat),
+            "longitude": float(mlng),
+            "location": {"lat": float(mlat), "lng": float(mlng)},
+            "geohash": m.get("geohash") or "",
+            "serviceCategories": cats,
+            "services": cats,
+            "isOnline": True,
+            "isAvailable": True,
+            "isVerified": True,
+            "ratingAvg": float(m.get("ratingAvg") or 0),
+            "ratingCount": int(m.get("ratingCount") or 0),
+            "distance": round(dist, 2),
+            "etaMins": eta,
+        })
+
+    results.sort(key=lambda item: item["distance"])
+    return results
 
 
 def trigger_sos(db, uid: str, booking_id: str, lat: float | None, lng: float | None, note: str = "") -> dict:

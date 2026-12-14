@@ -13,10 +13,10 @@ export function BookingsTab({ bookings, mechs, search, range, setErr }) {
   const [selected, setSelected] = useState(null);
   const [busyId, setBusyId] = useState(null);
 
-  const changeStatus = async (id, status) => {
+  const changeStatus = async (id, status, reason = "Cancelled by Admin") => {
     setBusyId(id);
     try {
-      await apiPost(`/api/bookings/${id}/status`, { status });
+      await apiPost(`/api/bookings/${id}/status`, { status, reason });
     } catch (e) { setErr?.(e.message); }
     setBusyId(null);
   };
@@ -102,6 +102,9 @@ export function BookingsTab({ bookings, mechs, search, range, setErr }) {
             Created: {fmtDate(selected.createdAt)} · Customer: {selected.customerName} · Mechanic: {selected.mechanicName}
             {selected.customerAddress ? ` · Address: ${selected.customerAddress}` : ""}
           </p>
+          {selected.cancellationReason && (
+            <p className="error">Cancelled ({selected.cancelledBy || "user"}): {selected.cancellationReason}</p>
+          )}
           <StatusTracker status={selected.status} />
           {(selected.damagePhotos?.length > 0 || selected.beforePhotos?.length > 0 || selected.afterPhotos?.length > 0) && (
             <div className="photo-grid">

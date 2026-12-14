@@ -22,11 +22,14 @@ service cloud.firestore {
       allow create: if request.auth.uid == uid
         && request.resource.data.approved == false
         && request.resource.data.faceVerified == false
-        && request.resource.data.available == false;
+        && request.resource.data.available == false
+        && request.resource.data.get('isVerified', false) == false
+        && request.resource.data.get('isOnline', false) == false
+        && request.resource.data.get('isAvailable', false) == false;
       allow update: if isAdmin() || (request.auth.uid == uid
-        // approval + identity + rating fields are written only by admin or Python backend
+        // approval + identity + verification + booking assignment + rating fields are written only by admin or Python backend
         && !request.resource.data.diff(resource.data).affectedKeys()
-             .hasAny(['approved', 'faceVerified', 'faceEnrolled', 'faceVerifiedAt', 'faceConsentAt', 'faceFailedAttempts', 'faceLockedUntil', 'ratingAvg', 'ratingCount'])
+             .hasAny(['approved', 'faceVerified', 'faceEnrolled', 'faceVerifiedAt', 'faceConsentAt', 'faceFailedAttempts', 'faceLockedUntil', 'ratingAvg', 'ratingCount', 'isVerified', 'currentBookingId'])
         && request.resource.data.get('bio', '').size() <= 300
         && request.resource.data.get('shopAddress', '').size() <= 200
         && request.resource.data.get('services', []) is list

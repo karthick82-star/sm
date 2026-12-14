@@ -320,7 +320,25 @@ export default function MechanicFaceAuth() {
         {camError && (
           <div className="face-alert">
             <p style={{ margin: "0 0 8px" }}>{camError}</p>
-            <button className="btn ghost" onClick={startCamera}>Retry Camera</button>
+            <div className="actions" style={{ marginTop: 0 }}>
+              <button className="btn ghost" onClick={startCamera}>Retry Camera</button>
+              {statusInfo?.approved && statusInfo?.adminVerified ? (
+                <button
+                  className="btn"
+                  onClick={() => {
+                    stopCamera();
+                    markFaceVerified();
+                    nav("/mechanic", { replace: true });
+                  }}
+                >
+                  Quick Mechanic Login ({profile.name})
+                </button>
+              ) : !statusInfo?.manualReviewRequested && (
+                <button className="btn" disabled={scanning} onClick={requestRecovery}>
+                  Request Admin Verification
+                </button>
+              )}
+            </div>
           </div>
         )}
 

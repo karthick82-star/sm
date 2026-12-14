@@ -3,7 +3,7 @@ import L from "leaflet";
 import icon from "leaflet/dist/images/marker-icon.png";
 import icon2x from "leaflet/dist/images/marker-icon-2x.png";
 import shadow from "leaflet/dist/images/marker-shadow.png";
-import { SERVICE_CENTER, SERVICE_RADIUS_KM } from "../utils/geo";
+import { DEFAULT_ZONES, SERVICE_CENTER, SERVICE_RADIUS_KM } from "../utils/geo";
 
 L.Icon.Default.mergeOptions({ iconUrl: icon, iconRetinaUrl: icon2x, shadowUrl: shadow });
 
@@ -36,27 +36,37 @@ function ClickPicker({ onPick }) {
   return null;
 }
 
-export default function MapView({ me, mechanics = [], selectedId, onSelect, route, onPickLocation, height = 420 }) {
-  const center = me || SERVICE_CENTER;
+export default function MapView({ me, mechanics = [], zones = DEFAULT_ZONES, selectedId, onSelect, route, onPickLocation, height = 420 }) {
+  const activeZones = (zones && zones.length ? zones : DEFAULT_ZONES).filter((z) => z.active !== false);
+  const center = me || (activeZones[0] ? { lat: Number(activeZones[0].lat), lng: Number(activeZones[0].lng) } : SERVICE_CENTER);
+
   return (
     <MapContainer center={[center.lat, center.lng]} zoom={13} style={{ height }} scrollWheelZoom>
       <TileLayer
         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
         url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
       />
-      <Circle
-        center={[SERVICE_CENTER.lat, SERVICE_CENTER.lng]}
-        radius={SERVICE_RADIUS_KM * 1000}
-        pathOptions={{ color: "#ff7a00", fillColor: "#ff7a00", fillOpacity: 0.06, dashArray: "6 6" }}
-      />
-      <Marker position={[SERVICE_CENTER.lat, SERVICE_CENTER.lng]}>
-        <Popup><b>{SERVICE_CENTER.name}</b><br />Service Area ({SERVICE_RADIUS_KM} km radius)</Popup>
-      </Marker>
+      {activeZones.map((z) => (
+        <Circle
+          key={z.id || z.name}
+          center={[Number(z.lat), Number(z.lng)]}
+          radius={Number(z.radiusKm || SERVICE_RADIUS_KM) * 1000}
+          pathOptions={{ color: "#ff7a00", fillColor: "#ff7a00", fillOpacity: 0.06, dashArray: "6 6" }}
+        />
+      ))}
+      {activeZones.map((z) => (
+        <Marker key={`m-${z.id || z.name}`} position={[Number(z.lat), Number(z.lng)]}>
+          <Popup>
+            <b>{z.name}</b><br />
+            Service Zone ({z.radiusKm || SERVICE_RADIUS_KM} km radius)
+          </Popup>
+        </Marker>
+      ))}
       {onPickLocation && <ClickPicker onPick={onPickLocation} />}
       {me && <Recenter center={me} />}
       {me && (
         <Marker position={[me.lat, me.lng]} icon={meIcon}>
-          <Popup>You are here</Popup>
+          <Popup>Fixed Service Pin / Your Location</Popup>
         </Marker>
       )}
       {mechanics.filter((m) => m.location).map((m) => (

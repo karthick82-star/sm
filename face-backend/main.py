@@ -9,7 +9,39 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from commerce import CommerceError, prepare_service_order, record_failed_payment, record_failed_registration, request_withdrawal, review_withdrawal, verify_booking_payment, verify_registration_payment, verify_service_otp, create_registration_order, require_role, issue_booking_otp, save_bank_details
+from commerce import (
+    CommerceError,
+    create_registration_order,
+    ensure_mechanic_wallet,
+    issue_booking_otp,
+    prepare_service_order,
+    record_failed_payment,
+    record_failed_registration,
+    request_withdrawal,
+    require_role,
+    review_withdrawal,
+    save_bank_details,
+    simulate_booking_payment,
+    verify_booking_payment,
+    verify_registration_payment,
+    verify_service_otp,
+)
+from operations import (
+    add_booking_photos,
+    cancel_sos,
+    create_booking,
+    delete_service_zone,
+    list_service_zones,
+    mark_notifications_read,
+    resolve_sos,
+    save_fcm_token,
+    set_booking_quote,
+    trigger_sos,
+    update_booking_progress,
+    update_booking_status,
+    update_live_location,
+    upsert_service_zone,
+)
 from face_engine import FaceEngine, FaceProcessingError
 from firebase_service import FirebaseService
 
@@ -32,6 +64,7 @@ async def lifespan(_app: FastAPI):
     face_engine = FaceEngine()
     firebase_svc = FirebaseService()
     firebase_svc.ensure_demo_mechanics()
+    list_service_zones(firebase_svc.db)
     yield
 
 
@@ -46,7 +79,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -235,6 +268,77 @@ class ReviewWithdrawalRequest(BaseModel):
     reason: str = ""
 
 
+class SimulatePaymentRequest(BaseModel):
+    bookingId: str
+    outcome: str = "success"
+
+
+class CreateBookingRequest(BaseModel):
+    mechanicId: str
+    vehicle: str = "bike"
+    service: str = "puncture"
+    note: str = ""
+    priority: str = "normal"
+    scheduledAt: str = ""
+    customerAddress: str = ""
+    customerLocation: dict
+    damagePhotos: list[str] = Field(default_factory=list)
+
+
+class BookingStatusRequest(BaseModel):
+    status: str
+    reason: str = ""
+
+
+class BookingQuoteRequest(BaseModel):
+    quote: float
+
+
+class BookingProgressRequest(BaseModel):
+    estimatedMins: int | None = None
+    repairProgress: str = ""
+
+
+class BookingPhotosRequest(BaseModel):
+    kind: str
+    photos: list[str]
+
+
+class LiveLocationRequest(BaseModel):
+    lat: float
+    lng: float
+
+
+class ServiceZoneRequest(BaseModel):
+    id: str = ""
+    name: str
+    lat: float
+    lng: float
+    radiusKm: float = 15.0
+    baseFare: float = 150.0
+    perKmRate: float = 15.0
+    active: bool = True
+
+
+class TriggerSosRequest(BaseModel):
+    bookingId: str
+    lat: float | None = None
+    lng: float | None = None
+    note: str = ""
+
+
+class ResolveSosRequest(BaseModel):
+    note: str = ""
+
+
+class MarkNotificationsRequest(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+
+
+class FcmTokenRequest(BaseModel):
+    token: str
+
+
 def _uid(authorization: str | None) -> str:
     if firebase_svc is None:
         raise HTTPException(status_code=503, detail="Backend not initialized.")
@@ -330,3 +434,99 @@ def approve_withdrawal(withdrawal_id: str, authorization: str | None = Header(de
 def reject_withdrawal(withdrawal_id: str, body: ReviewWithdrawalRequest, authorization: str | None = Header(default=None)):
     uid = _uid(authorization)
     return _commerce(lambda: review_withdrawal(firebase_svc.db, uid, withdrawal_id, False, body.reason))
+
+
+@app.post("/api/wallet/ensure")
+def ensure_wallet(authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: ensure_mechanic_wallet(firebase_svc.db, uid))
+
+
+@app.post("/api/payment/simulate")
+def simulate_payment(body: SimulatePaymentRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: simulate_booking_payment(firebase_svc.db, uid, body.bookingId, body.outcome))
+
+
+@app.post("/api/bookings")
+def api_create_booking(body: CreateBookingRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: create_booking(firebase_svc.db, uid, body.model_dump()))
+
+
+@app.post("/api/bookings/{booking_id}/status")
+def api_update_booking_status(booking_id: str, body: BookingStatusRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: update_booking_status(firebase_svc.db, uid, booking_id, body.status, body.reason))
+
+
+@app.post("/api/bookings/{booking_id}/quote")
+def api_set_booking_quote(booking_id: str, body: BookingQuoteRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: set_booking_quote(firebase_svc.db, uid, booking_id, body.quote))
+
+
+@app.post("/api/bookings/{booking_id}/progress")
+def api_update_booking_progress(booking_id: str, body: BookingProgressRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: update_booking_progress(firebase_svc.db, uid, booking_id, body.estimatedMins, body.repairProgress))
+
+
+@app.post("/api/bookings/{booking_id}/photos")
+def api_add_booking_photos(booking_id: str, body: BookingPhotosRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: add_booking_photos(firebase_svc.db, uid, booking_id, body.kind, body.photos))
+
+
+@app.post("/api/bookings/{booking_id}/location")
+def api_update_live_location(booking_id: str, body: LiveLocationRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: update_live_location(firebase_svc.db, uid, booking_id, body.lat, body.lng))
+
+
+@app.get("/api/zones")
+def api_list_zones(authorization: str | None = Header(default=None)):
+    _uid(authorization)
+    return _commerce(lambda: {"zones": list_service_zones(firebase_svc.db)})
+
+
+@app.post("/api/admin/zones")
+def api_upsert_zone(body: ServiceZoneRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: upsert_service_zone(firebase_svc.db, uid, body.model_dump()))
+
+
+@app.delete("/api/admin/zones/{zone_id}")
+def api_delete_zone(zone_id: str, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: delete_service_zone(firebase_svc.db, uid, zone_id))
+
+
+@app.post("/api/sos")
+def api_trigger_sos(body: TriggerSosRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: trigger_sos(firebase_svc.db, uid, body.bookingId, body.lat, body.lng, body.note))
+
+
+@app.post("/api/sos/{sos_id}/cancel")
+def api_cancel_sos(sos_id: str, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: cancel_sos(firebase_svc.db, uid, sos_id))
+
+
+@app.post("/api/sos/{sos_id}/resolve")
+def api_resolve_sos(sos_id: str, body: ResolveSosRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: resolve_sos(firebase_svc.db, uid, sos_id, body.note))
+
+
+@app.post("/api/notifications/read")
+def api_mark_notifications_read(body: MarkNotificationsRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: mark_notifications_read(firebase_svc.db, uid, body.ids))
+
+
+@app.post("/api/notifications/fcm-token")
+def api_save_fcm_token(body: FcmTokenRequest, authorization: str | None = Header(default=None)):
+    uid = _uid(authorization)
+    return _commerce(lambda: save_fcm_token(firebase_svc.db, uid, body.token))

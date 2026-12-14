@@ -1,15 +1,25 @@
 import { useMemo, useState } from "react";
 import { doc, setDoc, updateDoc } from "firebase/firestore";
 import { db } from "../../firebase";
+import { apiPost } from "../../utils/api";
 import StatusTracker from "../StatusTracker";
 import { DEFAULT_SERVICES } from "../../utils/services";
 import { PAGE_SIZE, dkey, downloadCsv, fmtDate, inRange } from "./adminUtils";
 
-export function BookingsTab({ bookings, mechs, search, range }) {
+export function BookingsTab({ bookings, mechs, search, range, setErr }) {
   const [statusFilter, setStatusFilter] = useState("all");
   const [mechFilter, setMechFilter] = useState("all");
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState(null);
+  const [busyId, setBusyId] = useState(null);
+
+  const changeStatus = async (id, status) => {
+    setBusyId(id);
+    try {
+      await apiPost(`/api/bookings/${id}/status`, { status });
+    } catch (e) { setErr?.(e.message); }
+    setBusyId(null);
+  };
 
   const list = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -79,10 +89,27 @@ export function BookingsTab({ bookings, mechs, search, range }) {
         <div className="card">
           <div className="row">
             <h3>Booking {selected.id}</h3>
-            <button className="btn ghost" onClick={() => setSelected(null)}>Close</button>
+            <div className="actions" style={{ marginTop: 0 }}>
+              {selected.status !== "completed" && selected.status !== "cancelled" && (
+                <button className="btn ghost" disabled={busyId === selected.id} onClick={() => changeStatus(selected.id, "cancelled")}>
+                  Cancel Booking
+                </button>
+              )}
+              <button className="btn ghost" onClick={() => setSelected(null)}>Close</button>
+            </div>
           </div>
-          <p className="muted">Created: {fmtDate(selected.createdAt)} · Customer: {selected.customerName} · Mechanic: {selected.mechanicName}</p>
+          <p className="muted">
+            Created: {fmtDate(selected.createdAt)} · Customer: {selected.customerName} · Mechanic: {selected.mechanicName}
+            {selected.customerAddress ? ` · Address: ${selected.customerAddress}` : ""}
+          </p>
           <StatusTracker status={selected.status} />
+          {(selected.damagePhotos?.length > 0 || selected.beforePhotos?.length > 0 || selected.afterPhotos?.length > 0) && (
+            <div className="photo-grid">
+              {(selected.damagePhotos || []).map((u, i) => <img key={`d-${i}`} className="photo-thumb" src={u} alt="Damage" title="Damage photo" />)}
+              {(selected.beforePhotos || []).map((u, i) => <img key={`b-${i}`} className="photo-thumb" src={u} alt="Before repair" title="Before repair" />)}
+              {(selected.afterPhotos || []).map((u, i) => <img key={`a-${i}`} className="photo-thumb" src={u} alt="After repair" title="After repair" />)}
+            </div>
+          )}
         </div>
       )}
     </div>

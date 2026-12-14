@@ -72,49 +72,12 @@ service cloud.firestore {
             || request.resource.data.mechanicId == request.auth.uid);
     }
 
-    // allowed status moves for a mechanic (nothing can skip a step)
-    function nextOk(from, to) {
-      return (from == 'pending' && (to == 'accepted' || to == 'rejected'))
-        || (from == 'accepted' && to == 'on_the_way')
-        || (from == 'on_the_way' && to == 'arrived')
-        || (from == 'arrived' && to == 'repairing');
-    }
-    function clientMoneyLocked() {
-      return !request.resource.data.diff(resource.data).affectedKeys()
-        .hasAny(['paymentStatus', 'paymentId', 'receipt', 'paidAt', 'orderId', 'orderAmount', 'settled', 'commission', 'mechanicEarning', 'otpStatus', 'otpVerifiedAt']);
-    }
-
     match /bookings/{id} {
       allow read: if signedIn() && (resource.data.customerId == request.auth.uid
         || resource.data.mechanicId == request.auth.uid || isAdmin());
-      allow create: if signedIn() && request.resource.data.customerId == request.auth.uid
-        && request.resource.data.status == 'pending'
-        && request.resource.data.paymentStatus == 'unpaid'
-        && !request.resource.data.keys().hasAny(['quote', 'orderId', 'amount', 'receipt'])
-        && notBlocked();
-      // mechanic may change `status` one step at a time up to repairing, set `quote`, and copy their own phone on accept.
-      // completion, OTP, payment, and commission are written only by the Python backend.
-      // customer may cancel their own pending booking.
-      allow update: if resource.data.status != 'completed'
-        && request.resource.data.status != 'completed'
-        && clientMoneyLocked()
-        && (isAdmin() || (resource.data.customerId == request.auth.uid
-        && resource.data.status == 'pending'
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-        && request.resource.data.status == 'cancelled') || (resource.data.mechanicId == request.auth.uid
-        && get(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.registrationPaid == true
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'quote', 'rejectionReason', 'estimatedMins', 'repairProgress', 'mechanicPhone'])
-        && (request.resource.data.status == resource.data.status
-            || nextOk(resource.data.status, request.resource.data.status))
-        && (resource.data.paymentStatus != 'paid'
-            || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['quote']))
-        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['mechanicPhone'])
-            || (resource.data.status == 'pending'
-                && request.resource.data.status == 'accepted'
-                && request.resource.data.mechanicPhone == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.phone))
-        && (!('quote' in request.resource.data)
-            || (request.resource.data.quote is number
-                && request.resource.data.quote > 0 && request.resource.data.quote <= 100000))));
+      // Booking creation, status transitions, quotes, OTPs, payments, and commissions
+      // are exclusively handled server-side by the FastAPI backend via Admin SDK.
+      allow write: if false;
     }
 
     match /payments/{id} {
@@ -168,6 +131,13 @@ service cloud.firestore {
     match /usedOtps/{code} { allow read, write: if false; }
     match /registrationOrders/{uid} { allow read, write: if false; }
     match /services/{id} { allow read: if signedIn(); allow write: if isAdmin(); }
+    match /serviceZones/{id} { allow read: if signedIn(); allow write: if false; }
+    match /sosAlerts/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid
+        || resource.data.mechanicId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+    match /fcmTokens/{uid} { allow read, write: if false; }
     match /reviews/{id} {
       allow read: if signedIn();
       // one review per completed booking (doc id == booking id), written by that booking's customer

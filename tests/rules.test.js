@@ -91,49 +91,20 @@ describe("mechanics", () => {
 });
 
 describe("bookings", () => {
-  it("customer can create a valid booking", () => assertSucceeds(addDoc(collection(as("cust1"), "bookings"), validBooking)));
-  it("cannot create as someone else, pre-paid, or with a quote", async () => {
-    const db = as("cust1");
-    await assertFails(addDoc(collection(db, "bookings"), { ...validBooking, customerId: "other" }));
-    await assertFails(addDoc(collection(db, "bookings"), { ...validBooking, paymentStatus: "paid" }));
-    await assertFails(addDoc(collection(db, "bookings"), { ...validBooking, quote: 1 }));
-    await assertFails(addDoc(collection(db, "bookings"), { ...validBooking, status: "completed" }));
+  it("clients cannot create or update bookings directly (FastAPI backend only)", async () => {
+    await assertFails(addDoc(collection(as("cust1"), "bookings"), validBooking));
+    await assertFails(addDoc(collection(as("cust2"), "bookings"), { ...validBooking, customerId: "cust2" }));
+    await assertFails(updateDoc(doc(as("cust1"), "bookings/b1"), { status: "cancelled" }));
+    await assertFails(updateDoc(doc(as("mech1"), "bookings/b1"), { status: "accepted" }));
+    await assertFails(updateDoc(doc(as("mech1"), "bookings/arrived1"), { quote: 450 }));
+    await assertFails(updateDoc(doc(as("admin1"), "bookings/b1"), { status: "completed" }));
   });
-  it("blocked customer cannot book", () => assertFails(addDoc(collection(as("cust2"), "bookings"), { ...validBooking, customerId: "cust2" })));
   it("only the customer, their mechanic and admin can read", async () => {
     await assertSucceeds(getDoc(doc(as("cust1"), "bookings/b1")));
     await assertSucceeds(getDoc(doc(as("mech1"), "bookings/b1")));
     await assertSucceeds(getDoc(doc(as("admin1"), "bookings/b1")));
     await assertFails(getDoc(doc(as("mech2"), "bookings/b1")));
     await assertFails(getDoc(doc(anon(), "bookings/b1")));
-  });
-  it("customer cannot update a booking", () => assertFails(updateDoc(doc(as("cust1"), "bookings/b1"), { status: "completed" })));
-  it("mechanic must move status one valid step at a time", async () => {
-    const db = as("mech1");
-    await assertFails(updateDoc(doc(db, "bookings/b1"), { status: "completed" }));
-    await assertFails(updateDoc(doc(db, "bookings/b1"), { status: "arrived" }));
-    await assertSucceeds(updateDoc(doc(db, "bookings/b1"), { status: "accepted" }));
-    await assertSucceeds(updateDoc(doc(db, "bookings/arrived1"), { status: "repairing" }));
-  });
-  it("another mechanic cannot touch it", () => assertFails(updateDoc(doc(as("mech2"), "bookings/b1"), { status: "accepted" })));
-  it("mechanic cannot change other fields", async () => {
-    const db = as("mech1");
-    await assertFails(updateDoc(doc(db, "bookings/b1"), { paymentStatus: "paid" }));
-    await assertFails(updateDoc(doc(db, "bookings/b1"), { mechanicId: "mech2" }));
-  });
-  it("mechanic cannot mark a job completed from the client", () =>
-    assertFails(updateDoc(doc(as("mech1"), "bookings/arrived1"), { status: "completed" })));
-  it("copies only the mechanic's own phone when accepting", async () => {
-    const db = as("mech1");
-    await assertSucceeds(updateDoc(doc(db, "bookings/b1"), { status: "accepted", mechanicPhone: "9000000001" }));
-    await assertFails(updateDoc(doc(db, "bookings/active1"), { mechanicPhone: "111" }));
-  });
-  it("quote must be 1..100000 and cannot change after payment", async () => {
-    const db = as("mech1");
-    await assertSucceeds(updateDoc(doc(db, "bookings/arrived1"), { quote: 450 }));
-    await assertFails(updateDoc(doc(db, "bookings/arrived1"), { quote: -5 }));
-    await assertFails(updateDoc(doc(db, "bookings/arrived1"), { quote: 999999 }));
-    await assertFails(updateDoc(doc(db, "bookings/paid1"), { quote: 1 }));
   });
 });
 
@@ -220,5 +191,10 @@ describe("mechanic profile & services", () => {
     await assertFails(setDoc(doc(as("cust1"), "services/evil"), { name: "x", active: true }));
     await assertFails(updateDoc(doc(as("mech1"), "services/puncture"), { active: false }));
     await assertSucceeds(setDoc(doc(as("admin1"), "services/ac-repair"), { name: "AC repair", active: true }));
+  });
+  it("serviceZones, sosAlerts, and fcmTokens lock client writes", async () => {
+    await assertFails(setDoc(doc(as("cust1"), "serviceZones/z1"), { name: "x" }));
+    await assertFails(setDoc(doc(as("cust1"), "sosAlerts/s1"), { customerId: "cust1" }));
+    await assertFails(setDoc(doc(as("cust1"), "fcmTokens/cust1"), { token: "abc" }));
   });
 });

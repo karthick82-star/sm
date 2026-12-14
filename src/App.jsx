@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Routes, Route, Navigate, Link } from "react-router-dom";
 import { useAuth } from "./AuthContext";
 import ProtectedRoute from "./components/ProtectedRoute";
@@ -12,18 +12,50 @@ const MechanicFaceAuth = lazy(() => import("./pages/MechanicFaceAuth"));
 
 function Nav() {
   const { profile, logout } = useAuth();
+  const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
+  const [installPrompt, setInstallPrompt] = useState(null);
+
+  useEffect(() => {
+    const on = () => setOnline(true);
+    const off = () => setOnline(false);
+    const onPrompt = (e) => { e.preventDefault(); setInstallPrompt(e); };
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
+    window.addEventListener("beforeinstallprompt", onPrompt);
+    return () => {
+      window.removeEventListener("online", on);
+      window.removeEventListener("offline", off);
+      window.removeEventListener("beforeinstallprompt", onPrompt);
+    };
+  }, []);
+
+  const installPwa = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    setInstallPrompt(null);
+  };
+
   return (
     <header className="nav">
-      <Link to="/" className="brand">🔧 Spot<span>Mechanic</span></Link>
-      {profile && (
-        <div className="nav-right">
-          <NotificationBell />
-          <Avatar />
-          <span className="role">{profile.role}</span>
-          <span className="hide-sm">{profile.name}</span>
-          <button className="btn ghost" onClick={logout}>Logout</button>
-        </div>
-      )}
+      <div className="nav-left">
+        <Link to="/" className="brand">🔧 Spot<span>Mechanic</span></Link>
+        <span className="demo-pill" title="Simulated & Razorpay Test Mode Only — No Real Money">DEMO MODE</span>
+        <span className={`conn-pill ${online ? "on" : "off"}`}>{online ? "Online" : "Offline"}</span>
+      </div>
+      <div className="nav-right">
+        {installPrompt && (
+          <button className="btn ghost" onClick={installPwa}>Install App</button>
+        )}
+        {profile && (
+          <>
+            <NotificationBell />
+            <Avatar />
+            <span className="role">{profile.role}</span>
+            <span className="hide-sm">{profile.name}</span>
+            <button className="btn ghost" onClick={logout}>Logout</button>
+          </>
+        )}
+      </div>
     </header>
   );
 }

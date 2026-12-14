@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { collection, query, where, onSnapshot, addDoc, updateDoc, doc, getDoc, serverTimestamp } from "firebase/firestore";
-import { auth, db } from "../firebase";
+import { collection, query, where, onSnapshot, updateDoc, doc, getDoc } from "firebase/firestore";
+import { db } from "../firebase";
 import { useAuth } from "../AuthContext";
-import { API_URL } from "../utils/api";
+import { apiPost } from "../utils/api";
 import MapView from "../components/MapView";
 import StatusTracker from "../components/StatusTracker";
 import Payment from "../components/Payment";
@@ -10,7 +10,8 @@ import BookingExtras from "../components/BookingExtras";
 import BookingChat from "../components/BookingChat";
 import CustomerGarage from "../components/customer/CustomerGarage";
 import { useServices } from "../utils/services";
-import { distanceKm, getRoute } from "../utils/geo";
+import { DEFAULT_ZONES, distanceKm, estimateFare, findActiveZone, getRoute } from "../utils/geo";
+import { prepareBookingPhoto } from "../utils/photos";
 import { fmtDate } from "../components/admin/adminUtils";
 
 const VEHICLES = ["bike", "car", "auto", "truck"];
@@ -24,8 +25,10 @@ export default function CustomerDashboard() {
   const [addrQuery, setAddrQuery] = useState(profile.savedAddress || "");
   const [geoErr, setGeoErr] = useState("");
   const [mechs, setMechs] = useState([]);
+  const [zones, setZones] = useState(DEFAULT_ZONES);
   const [bookings, setBookings] = useState([]);
   const [payments, setPayments] = useState([]);
+  const [sosAlerts, setSosAlerts] = useState([]);
   const [otps, setOtps] = useState({});
   const [liveMechLoc, setLiveMechLoc] = useState(null);
   const [sel, setSel] = useState(null);
@@ -33,6 +36,10 @@ export default function CustomerDashboard() {
   const [mechSearch, setMechSearch] = useState("");
   const [bkFilter, setBkFilter] = useState("all");
   const [form, setForm] = useState({ vehicle: "bike", service: "puncture", note: "", priority: "normal", scheduledAt: "" });
+  const [damagePhotos, setDamagePhotos] = useState([]);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [bookBusy, setBookBusy] = useState(false);
+  const [sosBusy, setSosBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [pName, setPName] = useState(profile.name || "");
   const [pPhone, setPPhone] = useState(profile.phone || "");
@@ -70,6 +77,18 @@ export default function CustomerDashboard() {
   ), [profile.id]);
 
   useEffect(() => onSnapshot(
+    collection(db, "serviceZones"),
+    (s) => { if (!s.empty) setZones(s.docs.map((d) => ({ id: d.id, ...d.data() }))); },
+    () => {}
+  ), []);
+
+  useEffect(() => onSnapshot(
+    query(collection(db, "sosAlerts"), where("customerId", "==", profile.id)),
+    (s) => setSosAlerts(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
+    () => {}
+  ), [profile.id]);
+
+  useEffect(() => onSnapshot(
     query(collection(db, "payments"), where("customerId", "==", profile.id)),
     (s) => setPayments(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
     () => {}
@@ -81,17 +100,28 @@ export default function CustomerDashboard() {
     (s) => setReviewed(new Set(s.docs.map((d) => d.data().bookingId)))
   ), [profile.id]);
 
+  const activeZone = useMemo(() => findActiveZone(fixedLoc || me, zones), [fixedLoc, me, zones]);
+
   const nearby = useMemo(() => {
     const q = mechSearch.trim().toLowerCase();
     const origin = fixedLoc || me;
     return mechs
       .filter((m) => (!m.services || m.services.includes(form.service)) && (!q || (m.name || "").toLowerCase().includes(q)))
-      .map((m) => ({ ...m, distance: origin && m.location ? distanceKm(origin, m.location) : null }))
+      .map((m) => ({
+        ...m,
+        distance: origin && m.location ? distanceKm(origin, m.location) : null,
+        inZone: m.location ? Boolean(findActiveZone(m.location, zones)) : true,
+      }))
       .sort((a, b) => (a.distance ?? 1e9) - (b.distance ?? 1e9));
-  }, [mechs, fixedLoc, me, form.service, mechSearch]);
+  }, [mechs, fixedLoc, me, zones, form.service, mechSearch]);
 
   const selected = nearby.find((m) => m.id === sel);
+  const fareEstimate = useMemo(
+    () => (selected ? estimateFare(form.service, selected.distance || 0, activeZone, form.priority) : null),
+    [selected, form.service, activeZone, form.priority]
+  );
   const activeAssigned = bookings.find((b) => ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status));
+  const activeSos = activeAssigned ? sosAlerts.find((s) => s.bookingId === activeAssigned.id && s.status === "active") : null;
 
   // Issue & fetch private OTPs for active assigned bookings (before service completion)
   useEffect(() => {
@@ -100,12 +130,7 @@ export default function CustomerDashboard() {
       .forEach(async (b) => {
         try {
           if (!b.otpStatus) {
-            const token = await auth.currentUser?.getIdToken();
-            await fetch(`${API_URL}/api/orders/issue-otp`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-              body: JSON.stringify({ bookingId: b.id }),
-            });
+            await apiPost("/api/orders/issue-otp", { bookingId: b.id });
           }
           const s = await getDoc(doc(db, "orderOtps", b.id));
           if (s.exists() && s.data().code) setOtps((prev) => ({ ...prev, [b.id]: s.data().code }));
@@ -141,39 +166,75 @@ export default function CustomerDashboard() {
     } catch { setMsg("Address search unavailable. Click on the map to set your pin."); }
   };
 
+  const onDamagePhoto = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (damagePhotos.length >= 4) return setMsg("Maximum 4 damage photos allowed.");
+    setPhotoBusy(true); setMsg("");
+    try {
+      const url = await prepareBookingPhoto(file, `customer_${profile.id}`);
+      setDamagePhotos((prev) => [...prev, url]);
+    } catch (err) { setMsg(err.message); }
+    setPhotoBusy(false);
+  };
+
   const book = async () => {
     const bookingLoc = fixedLoc || me;
-    if (!selected || !bookingLoc) return setMsg("Select a mechanic and set your service location.");
+    if (!selected || !bookingLoc) return setMsg("Select a mechanic and set your fixed service location on the map.");
     if (bookings.some((b) => b.mechanicId === selected.id && b.status === "pending")) {
       return setMsg("You already have a pending request with this mechanic.");
     }
+    setBookBusy(true); setMsg("");
     try {
-      await addDoc(collection(db, "bookings"), {
-        customerId: profile.id,
-        customerName: profile.name,
-        customerPhone: profile.phone || "",
+      await apiPost("/api/bookings", {
         mechanicId: selected.id,
-        mechanicName: selected.name,
         vehicle: form.vehicle,
         service: form.service,
         note: form.note,
         priority: form.priority,
-        ...(form.scheduledAt ? { scheduledAt: form.scheduledAt } : {}),
+        scheduledAt: form.scheduledAt || "",
         customerLocation: bookingLoc,
         customerAddress: addrQuery || "",
-        isDemo: Boolean(selected.isDemo),
-        status: "pending",
-        paymentStatus: "unpaid",
-        createdAt: serverTimestamp(),
+        damagePhotos,
       });
       setMsg("Booking request sent with fixed service location!");
       setSel(null);
+      setDamagePhotos([]);
       setForm((f) => ({ ...f, note: "", scheduledAt: "" }));
     } catch (e) { setMsg(e.message); }
+    setBookBusy(false);
   };
 
   const cancelBooking = (id) =>
-    updateDoc(doc(db, "bookings", id), { status: "cancelled" }).catch((e) => setMsg(e.message));
+    apiPost(`/api/bookings/${id}/status`, { status: "cancelled" })
+      .then(() => setMsg("Booking cancelled."))
+      .catch((e) => setMsg(e.message));
+
+  const handleSos = async () => {
+    if (!activeAssigned) return;
+    setSosBusy(true); setMsg("");
+    try {
+      const loc = me || fixedLoc || activeAssigned.customerLocation;
+      await apiPost("/api/sos", {
+        bookingId: activeAssigned.id,
+        lat: loc?.lat ?? null,
+        lng: loc?.lng ?? null,
+        note: "Customer triggered SOS during active service.",
+      });
+      setMsg("SOS alert sent to SpotMechanic Admin with your booking & live location.");
+    } catch (e) { setMsg(e.message); }
+    setSosBusy(false);
+  };
+
+  const handleCancelSos = async (sosId) => {
+    setSosBusy(true); setMsg("");
+    try {
+      await apiPost(`/api/sos/${sosId}/cancel`);
+      setMsg("SOS false alarm cancelled.");
+    } catch (e) { setMsg(e.message); }
+    setSosBusy(false);
+  };
 
   const activeBookings = bookings.filter((b) => !["completed", "rejected", "cancelled"].includes(b.status));
   const completedBookings = bookings.filter((b) => b.status === "completed");
@@ -223,6 +284,9 @@ export default function CustomerDashboard() {
 
         {tab === "Overview" && (
           <div className="stack">
+            <div className="demo-banner">
+              <b>DEMO MODE ACTIVE:</b> All service bookings and Razorpay test payments are simulated — no real money is charged.
+            </div>
             <div className="stats">
               <div className="card stat"><small>Total Bookings</small><h2>{bookings.length}</h2></div>
               <div className="card stat"><small>Active Services</small><h2>{activeBookings.length}</h2></div>
@@ -259,15 +323,32 @@ export default function CustomerDashboard() {
               <small className="muted">
                 Tip: Click anywhere on the map to move your fixed service pin.
                 {fixedLoc && ` Pinned: ${fixedLoc.lat.toFixed(5)}, ${fixedLoc.lng.toFixed(5)}`}
+                {activeZone ? ` · Zone: ${activeZone.name}` : fixedLoc ? " · Outside configured zones (outstation estimate applies)" : ""}
               </small>
               {activeAssigned && (
-                <p className="badge ok" style={{ display: "inline-block", margin: "6px 0" }}>
-                  {liveMechLoc ? `Live Tracking Active: ${activeAssigned.mechanicName} is on the map` : `Assigned to ${activeAssigned.mechanicName} (waiting for live GPS)`}
-                </p>
+                <div className="sos-banner" style={{ margin: "8px 0" }}>
+                  <div className="row">
+                    <span>
+                      <b>{liveMechLoc ? `Live Tracking Active: ${activeAssigned.mechanicName} is moving on the map` : `Assigned to ${activeAssigned.mechanicName} (awaiting GPS)`}</b>
+                      {activeAssigned.estimatedMins ? ` · ETA ~${activeAssigned.estimatedMins} mins` : ""}
+                    </span>
+                    {!activeSos ? (
+                      <button className="btn" style={{ background: "#dc2626" }} disabled={sosBusy} onClick={handleSos}>
+                        Emergency SOS
+                      </button>
+                    ) : (
+                      <button className="btn ghost" disabled={sosBusy} onClick={() => handleCancelSos(activeSos.id)}>
+                        Cancel False Alarm
+                      </button>
+                    )}
+                  </div>
+                  <small>Admin alert only — shares your booking & location with Admin; does not call emergency services automatically.</small>
+                </div>
               )}
-              {geoErr && <p className="error">{geoErr}</p>}
+              {geoErr && <p className="error">GPS note: {geoErr}. You can search your address or click the map to pin your exact location.</p>}
               <MapView
                 me={fixedLoc || me}
+                zones={zones}
                 mechanics={
                   liveMechLoc && activeAssigned
                     ? [{ id: activeAssigned.mechanicId, name: `${activeAssigned.mechanicName} (Assigned)`, location: liveMechLoc }]
@@ -311,7 +392,46 @@ export default function CustomerDashboard() {
               </select>
               <input type="datetime-local" value={form.scheduledAt} onChange={(e) => setForm({ ...form, scheduledAt: e.target.value })} />
               <input placeholder="Describe vehicle problem (optional)" value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
-              <button className="btn" onClick={book} disabled={!sel}>Send booking request</button>
+              <div style={{ margin: "8px 0" }}>
+                <label className="btn ghost" style={{ fontSize: "0.85rem" }}>
+                  {photoBusy ? "Uploading photo…" : "Add Damage / Issue Photo (Optional)"}
+                  <input type="file" accept="image/jpeg,image/png,image/webp" hidden disabled={photoBusy} onChange={onDamagePhoto} />
+                </label>
+                {damagePhotos.length > 0 && (
+                  <div className="photo-grid">
+                    {damagePhotos.map((src, idx) => (
+                      <div key={idx} style={{ position: "relative" }}>
+                        <img className="photo-thumb" src={src} alt={`Issue ${idx + 1}`} />
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          style={{ position: "absolute", top: -6, right: -6, padding: "0 5px", fontSize: "0.7rem", background: "#fff" }}
+                          onClick={() => setDamagePhotos((p) => p.filter((_, i) => i !== idx))}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {fareEstimate && (
+                <div className="fare-box">
+                  <div className="row">
+                    <b>Estimated Demo Fare</b>
+                    <b>₹{fareEstimate.estimatedFare}</b>
+                  </div>
+                  <small className="muted">
+                    Base ₹{fareEstimate.baseCharge} + Distance ({fareEstimate.distanceKm} km × ₹{fareEstimate.perKmRate}) ₹{fareEstimate.distanceCharge}
+                    {fareEstimate.priorityFee > 0 ? ` + Emergency ₹${fareEstimate.priorityFee}` : ""}
+                    <br />
+                    {fareEstimate.disclaimer}
+                  </small>
+                </div>
+              )}
+              <button className="btn" onClick={book} disabled={!sel || bookBusy}>
+                {bookBusy ? "Sending request…" : "Send booking request"}
+              </button>
               {msg && <p className="muted">{msg}</p>}
             </section>
           </div>
@@ -346,10 +466,19 @@ export default function CustomerDashboard() {
                       Service Verification OTP: <b>{otps[b.id] || b.serviceOtp}</b>
                     </p>
                   )}
-                  {(b.estimatedMins || b.repairProgress) && (
+                  {(b.estimatedMins || b.repairProgress || b.estimatedFare) && (
                     <p className="muted">
-                      {b.estimatedMins ? `ETA: ~${b.estimatedMins} mins` : ""} {b.repairProgress ? `· ${b.repairProgress}` : ""}
+                      {b.estimatedFare ? `Est. Fare: ₹${b.estimatedFare}` : ""}
+                      {b.estimatedMins ? ` · ETA: ~${b.estimatedMins} mins` : ""}
+                      {b.repairProgress ? ` · ${b.repairProgress}` : ""}
                     </p>
+                  )}
+                  {(b.damagePhotos?.length > 0 || b.beforePhotos?.length > 0 || b.afterPhotos?.length > 0) && (
+                    <div className="photo-grid">
+                      {(b.damagePhotos || []).map((u, i) => <img key={`d-${i}`} className="photo-thumb" src={u} alt="Damage" title="Customer issue photo" />)}
+                      {(b.beforePhotos || []).map((u, i) => <img key={`b-${i}`} className="photo-thumb" src={u} alt="Before repair" title="Before repair" />)}
+                      {(b.afterPhotos || []).map((u, i) => <img key={`a-${i}`} className="photo-thumb" src={u} alt="After repair" title="After repair" />)}
+                    </div>
                   )}
                   <StatusTracker status={b.status} />
                   {b.status === "pending" && (

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { doc, onSnapshot, updateDoc, setDoc, collection, query, where, serverTimestamp } from "firebase/firestore";
-import { auth, db } from "../firebase";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { doc, onSnapshot, updateDoc, collection, query, where } from "firebase/firestore";
+import { db } from "../firebase";
 import { useAuth } from "../AuthContext";
 import MapView from "../components/MapView";
 import StatusTracker from "../components/StatusTracker";
@@ -9,8 +9,9 @@ import MechanicProfile from "../components/MechanicProfile";
 import MechanicWallet from "../components/mechanic/MechanicWallet";
 import BookingChat from "../components/BookingChat";
 import { BarChart } from "../components/Charts";
-import { STATUS_FLOW, STATUS_LABEL, distanceKm, isInsideServiceArea, SERVICE_CENTER } from "../utils/geo";
-import { API_URL } from "../utils/api";
+import { DEFAULT_ZONES, STATUS_FLOW, STATUS_LABEL, distanceKm, isInsideServiceArea } from "../utils/geo";
+import { apiPost } from "../utils/api";
+import { prepareBookingPhoto } from "../utils/photos";
 import { dkey, downloadCsv, fmtDate, inRange } from "../components/admin/adminUtils";
 
 const TABS = ["Overview", "Jobs", "Live Map", "Wallet", "Earnings", "Profile"];
@@ -20,10 +21,12 @@ export default function MechanicDashboard() {
   const [tab, setTab] = useState("Overview");
   const [m, setM] = useState(null);
   const [wallet, setWallet] = useState(null);
+  const [zones, setZones] = useState(DEFAULT_ZONES);
   const [bookings, setBookings] = useState([]);
   const [payments, setPayments] = useState([]);
   const [reviews, setReviews] = useState([]);
   const [me, setMe] = useState(null);
+  const [gpsErr, setGpsErr] = useState("");
   const [err, setErr] = useState("");
   const [jobFilter, setJobFilter] = useState("all");
   const [rejectId, setRejectId] = useState(null);
@@ -32,10 +35,19 @@ export default function MechanicDashboard() {
   const [progMap, setProgMap] = useState({});
   const [otpMap, setOtpMap] = useState({});
   const [otpBusy, setOtpBusy] = useState(false);
+  const [photoBusyId, setPhotoBusyId] = useState(null);
   const [earnPeriod, setEarnPeriod] = useState("monthly");
+  const lastGpsPushRef = useRef(0);
+
+  useEffect(() => {
+    apiPost("/api/wallet/ensure").catch(() => {});
+  }, [profile.id]);
 
   useEffect(() => onSnapshot(doc(db, "mechanics", profile.id), (s) => setM({ id: s.id, ...s.data() })), [profile.id]);
-  useEffect(() => onSnapshot(doc(db, "wallets", profile.id), (s) => setWallet(s.exists() ? s.data() : { registrationPaid: false }), () => {}), [profile.id]);
+  useEffect(() => onSnapshot(doc(db, "wallets", profile.id), (s) => setWallet(s.exists() ? s.data() : null), () => {}), [profile.id]);
+  useEffect(() => onSnapshot(collection(db, "serviceZones"), (s) => {
+    if (!s.empty) setZones(s.docs.map((d) => ({ id: d.id, ...d.data() })));
+  }, () => {}), []);
   useEffect(() => onSnapshot(
     query(collection(db, "bookings"), where("mechanicId", "==", profile.id)),
     (s) => setBookings(s.docs.map((d) => ({ id: d.id, ...d.data() }))
@@ -44,36 +56,45 @@ export default function MechanicDashboard() {
   useEffect(() => onSnapshot(
     query(collection(db, "payments"), where("mechanicId", "==", profile.id)),
     (s) => setPayments(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
-    () => {}), [profile.id]);
+    () => { }), [profile.id]);
   useEffect(() => onSnapshot(
     query(collection(db, "reviews"), where("mechanicId", "==", profile.id)),
     (s) => setReviews(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
-    () => {}), [profile.id]);
+    () => { }), [profile.id]);
 
-  // Push live GPS to Firestore only while mechanic is online/available, plus private liveLocations for active jobs
+  // Push throttled live GPS (every 6s) only while mechanic is online/available and has active jobs
   useEffect(() => {
-    if (!m?.available || !navigator.geolocation) return;
+    if (!m?.available) return;
+    if (!navigator.geolocation) {
+      setGpsErr("Geolocation is not supported by this browser.");
+      return;
+    }
+    setGpsErr("");
+    const activeJobs = bookings.filter((b) => ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status));
     const id = navigator.geolocation.watchPosition(
       async (p) => {
         const loc = { lat: p.coords.latitude, lng: p.coords.longitude };
         setMe(loc);
+        setGpsErr("");
+        const now = Date.now();
+        if (now - lastGpsPushRef.current < 6000) return;
+        lastGpsPushRef.current = now;
         try {
-          await updateDoc(doc(db, "mechanics", profile.id), { location: loc });
-          const activeJobs = bookings.filter((b) => ["accepted", "on_the_way", "arrived", "repairing"].includes(b.status));
-          await Promise.all(activeJobs.map((b) =>
-            setDoc(doc(db, "liveLocations", b.id), {
-              mechanicId: profile.id,
-              customerId: b.customerId,
-              lat: loc.lat,
-              lng: loc.lng,
-              updatedAt: serverTimestamp(),
-              active: true,
-            }, { merge: true }).catch(() => {})
-          ));
-        } catch (e) { setErr(e.message); }
+          if (activeJobs.length > 0) {
+            await Promise.all(activeJobs.map((b) => apiPost(`/api/bookings/${b.id}/location`, loc).catch(() => {})));
+          } else {
+            await updateDoc(doc(db, "mechanics", profile.id), { location: loc });
+          }
+        } catch (e) { setGpsErr(e.message); }
       },
-      (e) => setErr(e.message),
-      { enableHighAccuracy: true, maximumAge: 5000 }
+      (e) => {
+        setGpsErr(
+          e.code === 1
+            ? "GPS permission denied. Enable location access in browser settings to share live tracking."
+            : e.message || "Location service unavailable."
+        );
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
     );
     return () => navigator.geolocation.clearWatch(id);
   }, [profile.id, m?.available, bookings]);
@@ -83,22 +104,31 @@ export default function MechanicDashboard() {
     if (otp.length !== 6) return setErr("Enter the 6-digit customer OTP.");
     setErr(""); setOtpBusy(true);
     try {
-      const token = await auth.currentUser?.getIdToken();
-      const res = await fetch(`${API_URL}/api/orders/verify-otp`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ bookingId, otp }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "OTP verification failed");
+      await apiPost("/api/orders/verify-otp", { bookingId, otp });
       setOtpMap((prev) => ({ ...prev, [bookingId]: "" }));
     } catch (e) { setErr(e.message); }
     setOtpBusy(false);
   };
 
   const toggle = () => updateDoc(doc(db, "mechanics", profile.id), { available: !m.available }).catch((e) => setErr(e.message));
-  const setStatus = (b, status, extra = {}) =>
-    updateDoc(doc(db, "bookings", b.id), { status, ...extra }).catch((e) => setErr(e.message));
+  const setStatus = (b, status, reason = "") =>
+    apiPost(`/api/bookings/${b.id}/status`, { status, reason }).catch((e) => setErr(e.message));
+  const saveProgress = (b) =>
+    apiPost(`/api/bookings/${b.id}/progress`, {
+      estimatedMins: Number(etaMap[b.id] ?? b.estimatedMins ?? 0) || null,
+      repairProgress: progMap[b.id] ?? b.repairProgress ?? "",
+    }).catch((e) => setErr(e.message));
+  const uploadRepairPhoto = async (b, kind, e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setPhotoBusyId(b.id); setErr("");
+    try {
+      const url = await prepareBookingPhoto(file, b.id);
+      await apiPost(`/api/bookings/${b.id}/photos`, { kind, photos: [url] });
+    } catch (x) { setErr(x.message); }
+    setPhotoBusyId(null);
+  };
   const next = (s) => STATUS_FLOW[STATUS_FLOW.indexOf(s) + 1];
 
   const paidPayments = useMemo(() => payments.filter((p) => p.status === "paid"), [payments]);
@@ -115,8 +145,8 @@ export default function MechanicDashboard() {
       const d = new Date(p.createdAt.seconds * 1000);
       const k =
         earnPeriod === "daily" ? d.toLocaleDateString("en-CA").slice(5)
-        : earnPeriod === "weekly" ? `W${Math.ceil(d.getDate() / 7)} ${d.toLocaleString("en", { month: "short" })}`
-        : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+          : earnPeriod === "weekly" ? `W${Math.ceil(d.getDate() / 7)} ${d.toLocaleString("en", { month: "short" })}`
+            : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
       map[k] = (map[k] || 0) + (p.amount || 0);
     });
     const out = Object.entries(map).slice(-8).map(([label, value]) => ({ label, value }));
@@ -173,8 +203,9 @@ export default function MechanicDashboard() {
         </div>
 
         {err && <p className="error">{err}</p>}
-        {me && !isInsideServiceArea(me) && (
-          <p className="error">You are outside the {SERVICE_CENTER.name} service area (15 km radius).</p>
+        {gpsErr && <p className="error">{gpsErr}</p>}
+        {me && !isInsideServiceArea(me, zones) && (
+          <p className="error">You are outside all configured active service zones.</p>
         )}
         {m.approved && !canGo && !m.available && (
           <p className="muted">Complete your profile in the Profile tab to go available.</p>
@@ -182,6 +213,9 @@ export default function MechanicDashboard() {
 
         {tab === "Overview" && (
           <div className="stack">
+            <div className="demo-banner">
+              <b>DEMO MONEY MODE:</b> Virtual Wallet Balance <b>₹{Number(wallet?.balance ?? 1000).toFixed(0)}</b> (includes one-time ₹1,000 demo credit — non-real funds).
+            </div>
             <div className="stats">
               <div className="card stat"><small>Total Bookings</small><h2>{bookings.length}</h2><small className="muted">{todayCount} today</small></div>
               <div className="card stat"><small>Pending / Active</small><h2>{pendingCount} / {activeCount}</h2></div>
@@ -205,11 +239,6 @@ export default function MechanicDashboard() {
               </div>
             </div>
             <div className="card">
-              {!wallet?.registrationPaid && (
-                <p className="error" style={{ marginBottom: 10 }}>
-                  Initial ₹500 wallet deposit required before accepting orders. Go to the Wallet tab to complete it.
-                </p>
-              )}
               {filteredJobs.length === 0 && <p className="muted">No jobs in this filter.</p>}
               {filteredJobs.map((b) => (
                 <div key={b.id} className="booking">
@@ -233,6 +262,13 @@ export default function MechanicDashboard() {
                     </p>
                   )}
                   {b.rejectionReason && <p className="error">Rejected: {b.rejectionReason}</p>}
+                  {(b.damagePhotos?.length > 0 || b.beforePhotos?.length > 0 || b.afterPhotos?.length > 0) && (
+                    <div className="photo-grid">
+                      {(b.damagePhotos || []).map((u, i) => <img key={`d-${i}`} className="photo-thumb" src={u} alt="Customer issue" title="Customer issue photo" />)}
+                      {(b.beforePhotos || []).map((u, i) => <img key={`b-${i}`} className="photo-thumb" src={u} alt="Before repair" title="Before repair" />)}
+                      {(b.afterPhotos || []).map((u, i) => <img key={`a-${i}`} className="photo-thumb" src={u} alt="After repair" title="After repair" />)}
+                    </div>
+                  )}
                   <StatusTracker status={b.status} />
                   <QuoteInput b={b} />
 
@@ -251,26 +287,24 @@ export default function MechanicDashboard() {
                         onChange={(e) => setProgMap({ ...progMap, [b.id]: e.target.value })}
                         style={{ maxWidth: 260 }}
                       />
-                      <button
-                        className="btn ghost"
-                        onClick={() => setStatus(b, b.status, {
-                          estimatedMins: Number(etaMap[b.id] ?? b.estimatedMins ?? 0) || null,
-                          repairProgress: progMap[b.id] ?? b.repairProgress ?? "",
-                        })}
-                      >
+                      <button className="btn ghost" onClick={() => saveProgress(b)}>
                         Save Progress
                       </button>
+                      <label className="btn ghost" style={{ fontSize: "0.82rem" }}>
+                        {photoBusyId === b.id ? "Uploading…" : "Before Photo"}
+                        <input type="file" accept="image/jpeg,image/png,image/webp" hidden disabled={photoBusyId === b.id} onChange={(e) => uploadRepairPhoto(b, "before", e)} />
+                      </label>
+                      <label className="btn ghost" style={{ fontSize: "0.82rem" }}>
+                        {photoBusyId === b.id ? "Uploading…" : "After Photo"}
+                        <input type="file" accept="image/jpeg,image/png,image/webp" hidden disabled={photoBusyId === b.id} onChange={(e) => uploadRepairPhoto(b, "after", e)} />
+                      </label>
                     </div>
                   )}
 
                   <div className="actions">
                     {b.status === "pending" && (
                       <>
-                        <button
-                          className="btn"
-                          disabled={!wallet?.registrationPaid}
-                          onClick={() => setStatus(b, "accepted", { mechanicPhone: profile.phone || "" })}
-                        >
+                        <button className="btn" onClick={() => setStatus(b, "accepted")}>
                           Accept
                         </button>
                         <button className="btn ghost" onClick={() => setRejectId(rejectId === b.id ? null : b.id)}>Reject</button>
@@ -322,7 +356,7 @@ export default function MechanicDashboard() {
                       <button
                         className="btn"
                         onClick={() => {
-                          setStatus(b, "rejected", { rejectionReason: rejectReason || "Unavailable" });
+                          setStatus(b, "rejected", rejectReason || "Unavailable");
                           setRejectId(null);
                           setRejectReason("");
                         }}
@@ -352,6 +386,7 @@ export default function MechanicDashboard() {
               </div>
               <MapView
                 me={me || m.location}
+                zones={zones}
                 mechanics={activeJob ? [{ id: activeJob.id, name: `${activeJob.customerName} (Service Pin)`, location: activeJob.customerLocation }] : []}
                 height={420}
               />

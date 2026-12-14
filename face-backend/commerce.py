@@ -8,16 +8,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import os
 import secrets
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import httpx
-from firebase_admin import firestore as fb_firestore
+from firebase_admin import firestore as fb_firestore, messaging as fb_messaging
 
 IST = ZoneInfo("Asia/Kolkata")
 COMMISSION_PERCENT = 15
+INITIAL_DEMO_WALLET_RUPEES = 1000.0
 REGISTRATION_FEE_RUPEES = 500
 MIN_WITHDRAWAL_RUPEES = 200
 ACTIVE_STATUSES = ("accepted", "on_the_way", "arrived", "repairing")
@@ -31,16 +33,55 @@ class CommerceError(Exception):
         self.detail = detail
 
 
-def razorpay_keys() -> tuple[str, str]:
+def has_razorpay_keys() -> bool:
     if os.getenv("RAZORPAY_MODE", "test").strip().lower() != "test":
         raise CommerceError(400, "Only RAZORPAY_MODE=test is allowed.")
-    key_id = os.getenv("RAZORPAY_KEY_ID", "")
-    key_secret = os.getenv("RAZORPAY_KEY_SECRET", "")
-    if not key_id or not key_secret:
-        raise CommerceError(500, "Razorpay keys not configured on server.")
-    if not key_id.startswith("rzp_test_"):
+    key_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    key_secret = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+    if key_id and not key_id.startswith("rzp_test_"):
         raise CommerceError(400, "Live Razorpay keys are blocked; only rzp_test_ keys are allowed.")
-    return key_id, key_secret
+    return bool(key_id and key_secret)
+
+
+def razorpay_keys() -> tuple[str, str]:
+    if not has_razorpay_keys():
+        raise CommerceError(500, "Razorpay test keys not configured on server.")
+    return os.getenv("RAZORPAY_KEY_ID", "").strip(), os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+
+
+def notify_user(db, user_id: str, title: str, body: str, kind: str = "info", booking_id: str = "") -> None:
+    """Write an in-app Firestore notification and best-effort FCM push if a token exists."""
+    if not user_id:
+        return
+    try:
+        db.collection("notifications").document().set({
+            "userId": user_id,
+            "title": title,
+            "body": body,
+            "kind": kind,
+            "bookingId": booking_id,
+            "demoMode": True,
+            "read": False,
+            "createdAt": fb_firestore.SERVER_TIMESTAMP,
+        })
+        tok_snap = db.collection("fcmTokens").document(user_id).get()
+        token = (tok_snap.to_dict() or {}).get("token") if tok_snap.exists else None
+        if token:
+            fb_messaging.send(fb_messaging.Message(
+                notification=fb_messaging.Notification(title=title, body=body),
+                data={"kind": kind, "bookingId": booking_id},
+                token=token,
+            ))
+    except Exception:
+        pass
+
+
+def notify_admins(db, title: str, body: str, kind: str = "alert", booking_id: str = "") -> None:
+    try:
+        for snap in db.collection("users").where("role", "==", "admin").stream():
+            notify_user(db, snap.id, title, body, kind=kind, booking_id=booking_id)
+    except Exception:
+        pass
 
 
 def payment_signature(secret: str, order_id: str, payment_id: str) -> str:
@@ -268,9 +309,22 @@ def verify_booking_payment(db, uid: str, booking_id: str, order_id: str, payment
                 booking_update["mechanicEarning"], booking_update["commission"],
                 booking_id, "Service earning (85%)", wallet_current,
             )
-        return {"paid": True, "receipt": receipt, "otpIssued": bool(code)}
+        return {
+            "paid": True,
+            "receipt": receipt,
+            "otpIssued": bool(code),
+            "customerId": booking.get("customerId"),
+            "mechanicId": booking.get("mechanicId"),
+            "amount": amount,
+            "mechanicEarning": booking_update.get("mechanicEarning"),
+        }
 
-    return _txn(transaction)
+    res = _txn(transaction)
+    if res.get("paid") and not res.get("already"):
+        notify_user(db, res.get("customerId", ""), "Demo Payment Successful", f"₹{res['amount']:.0f} test payment verified ({res['receipt']}).", kind="payment", booking_id=booking_id)
+        if res.get("mechanicEarning"):
+            notify_user(db, res.get("mechanicId", ""), "Demo Earning Credited", f"₹{res['mechanicEarning']:.0f} (85%) added to your demo wallet.", kind="payment", booking_id=booking_id)
+    return {"paid": True, "receipt": res["receipt"], "otpIssued": res.get("otpIssued", False), "already": res.get("already", False)}
 
 
 def issue_booking_otp(db, uid: str, booking_id: str) -> dict:
@@ -307,9 +361,12 @@ def issue_booking_otp(db, uid: str, booking_id: str) -> dict:
             "createdAt": now,
         })
         tx.update(booking_ref, {"otpStatus": "issued", "otpAttempts": 0})
-        return {"otpIssued": True}
+        return {"otpIssued": True, "customerId": booking.get("customerId")}
 
-    return _txn(transaction)
+    res = _txn(transaction)
+    if res.get("otpIssued") and not res.get("already"):
+        notify_user(db, res.get("customerId", ""), "Service OTP Issued", "Your unique 6-digit service OTP is ready in Bookings.", kind="otp", booking_id=booking_id)
+    return {"otpIssued": res.get("otpIssued", False), "already": res.get("already", False)}
 
 
 def save_bank_details(db, uid: str, bank: dict) -> dict:
@@ -401,7 +458,69 @@ def verify_service_otp(db, uid: str, booking_id: str, otp: str) -> dict:
     result = _txn(transaction)
     if not result.get("ok"):
         raise CommerceError(400, "Incorrect OTP.")
+    snap = booking_ref.get()
+    if snap.exists:
+        b = snap.to_dict() or {}
+        notify_user(
+            db,
+            b.get("customerId", ""),
+            "Service completed (Demo Mode)",
+            f"{b.get('mechanicName', 'Mechanic')} verified your OTP. Proceed with Demo Test Checkout.",
+            kind="booking_completed",
+            booking_id=booking_id,
+        )
     return result
+
+
+def ensure_mechanic_wallet(db, uid: str) -> dict:
+    """Create a ₹1,000 virtual demo wallet once for a mechanic; never duplicate on repeat logins."""
+    require_role(db, uid, {"mechanic"})
+    wallet_ref = db.collection("wallets").document(uid)
+    transaction = db.transaction()
+
+    @fb_firestore.transactional
+    def _txn(tx):
+        snap = wallet_ref.get(transaction=tx)
+        if snap.exists:
+            data = snap.to_dict() or {}
+            return {
+                "created": False,
+                "balance": _money(data.get("balance")),
+                "initialDemoCredit": _money(data.get("initialDemoCredit")),
+                "demoMode": True,
+            }
+        now = fb_firestore.SERVER_TIMESTAMP
+        tx.set(wallet_ref, {
+            "mechanicId": uid,
+            "balance": INITIAL_DEMO_WALLET_RUPEES,
+            "initialDemoCredit": INITIAL_DEMO_WALLET_RUPEES,
+            "totalEarned": 0.0,
+            "totalCommission": 0.0,
+            "totalWithdrawn": 0.0,
+            "pendingWithdrawal": 0.0,
+            "registrationPaid": True,
+            "registrationStatus": "demo_credited",
+            "demoMode": True,
+            "createdAt": now,
+            "updatedAt": now,
+        })
+        tx.set(db.collection("walletTransactions").document(), {
+            "mechanicId": uid,
+            "type": "initial_demo_credit",
+            "status": "completed",
+            "amount": INITIAL_DEMO_WALLET_RUPEES,
+            "demoMode": True,
+            "note": "Initial ₹1,000 virtual demo wallet balance (non-real funds)",
+            "createdAt": now,
+        })
+        return {
+            "created": True,
+            "balance": INITIAL_DEMO_WALLET_RUPEES,
+            "initialDemoCredit": INITIAL_DEMO_WALLET_RUPEES,
+            "demoMode": True,
+        }
+
+    return _txn(transaction)
 
 
 def _credit_wallet(
@@ -422,11 +541,13 @@ def _credit_wallet(
     tx.set(wallet_ref, {
         "mechanicId": mechanic_id,
         "balance": round(balance, 2),
+        "initialDemoCredit": _money(current.get("initialDemoCredit")) or INITIAL_DEMO_WALLET_RUPEES,
         "totalEarned": round(total, 2),
         "totalCommission": round(total_comm, 2),
         "totalWithdrawn": _money(current.get("totalWithdrawn")),
         "pendingWithdrawal": _money(current.get("pendingWithdrawal")),
-        "registrationPaid": bool(current.get("registrationPaid")),
+        "registrationPaid": True if current.get("registrationPaid") is None else bool(current.get("registrationPaid")),
+        "demoMode": True,
         "updatedAt": now,
     }, merge=True)
     tx.set(db.collection("walletTransactions").document(), {
@@ -436,6 +557,7 @@ def _credit_wallet(
         "amount": earning,
         "commission": commission,
         "bookingId": booking_id,
+        "demoMode": True,
         "note": note,
         "createdAt": now,
     })
@@ -445,7 +567,8 @@ def _credit_wallet(
         "status": "completed",
         "amount": commission,
         "bookingId": booking_id,
-        "note": "Admin commission (15%)",
+        "demoMode": True,
+        "note": "Platform commission (15% demo ledger)",
         "createdAt": now,
     })
 
@@ -616,6 +739,8 @@ def request_withdrawal(db, uid: str, amount: float, bank: dict | None = None, no
         if message:
             raise CommerceError(400, message)
         debit = round(float(amount), 2)
+        if balance - debit < 0:
+            raise CommerceError(400, "Wallet balance cannot become negative.")
         pending = _money(wallet.get("pendingWithdrawal")) + debit
         ts = fb_firestore.SERVER_TIMESTAMP
         withdrawal_ref = db.collection("withdrawals").document()
@@ -627,12 +752,15 @@ def request_withdrawal(db, uid: str, amount: float, bank: dict | None = None, no
             "bankName": details["bankName"],
             "ifsc": details["ifsc"],
             "accountHolder": details["accountHolder"],
+            "demoMode": True,
             "updatedAt": ts,
         }, merge=True)
         tx.set(withdrawal_ref, {
             "mechanicId": uid,
             "amount": debit,
             "status": "pending",
+            "demoMode": True,
+            "isDemoWithdrawal": True,
             **details,
             "createdAt": ts,
         })
@@ -642,12 +770,15 @@ def request_withdrawal(db, uid: str, amount: float, bank: dict | None = None, no
             "status": "pending",
             "amount": debit,
             "withdrawalId": withdrawal_ref.id,
-            "note": "Withdrawal requested",
+            "demoMode": True,
+            "note": "Demo withdrawal requested (Tuesday policy)",
             "createdAt": ts,
         })
-        return {"requested": True, "id": withdrawal_ref.id, "status": "pending"}
+        return {"requested": True, "id": withdrawal_ref.id, "status": "pending", "demoMode": True}
 
-    return _txn(transaction)
+    res = _txn(transaction)
+    notify_admins(db, "New Demo Withdrawal Request", f"Mechanic requested a ₹{amount:.0f} demo withdrawal.", kind="withdrawal", booking_id=res["id"])
+    return res
 
 
 def review_withdrawal(db, admin_uid: str, withdrawal_id: str, approve: bool, reason: str = "") -> dict:
@@ -705,12 +836,22 @@ def review_withdrawal(db, admin_uid: str, withdrawal_id: str, approve: bool, rea
             "status": "approved" if approve else "rejected",
             "amount": amount,
             "withdrawalId": withdrawal_id,
-            "note": note,
+            "demoMode": True,
+            "note": f"Demo {note}",
             "createdAt": ts,
         })
-        return {"status": "approved" if approve else "rejected"}
+        return {"status": "approved" if approve else "rejected", "mechanicId": mechanic_id, "amount": amount}
 
-    return _txn(transaction)
+    res = _txn(transaction)
+    notify_user(
+        db,
+        res["mechanicId"],
+        f"Demo Withdrawal {res['status'].title()}",
+        f"Your ₹{res['amount']:.0f} demo withdrawal request was {res['status']}.",
+        kind="withdrawal_review",
+        booking_id=withdrawal_id,
+    )
+    return {"status": res["status"]}
 
 
 def prepare_service_order(db, uid: str, booking_id: str) -> dict:
@@ -730,9 +871,109 @@ def prepare_service_order(db, uid: str, booking_id: str) -> dict:
     if amount <= 0 or status != "completed":
         raise CommerceError(400, "Payment opens after OTP service completion and mechanic quote.")
     paise = int(round(amount * 100))
-    if booking.get("orderId") and int(booking.get("orderAmount") or 0) == paise:
+    if not has_razorpay_keys():
+        sim_order_id = f"sim_order_{booking_id[:12]}_{paise}"
+        ref.update({"orderId": sim_order_id, "orderAmount": paise, "paymentStatus": "pending", "demoMode": True})
+        return {"mode": "simulated", "orderId": sim_order_id, "amount": paise, "demoMode": True}
+    if booking.get("orderId") and int(booking.get("orderAmount") or 0) == paise and booking.get("paymentStatus") != "failed":
         key_id, _secret = razorpay_keys()
-        return {"orderId": booking["orderId"], "amount": paise, "keyId": key_id, "reused": True}
+        return {"mode": "razorpay_test", "orderId": booking["orderId"], "amount": paise, "keyId": key_id, "reused": True, "demoMode": True}
     order = create_razorpay_order(amount, f"bk_{booking_id[:20]}")
-    ref.update({"orderId": order["orderId"], "orderAmount": paise, "paymentStatus": "pending"})
+    order["mode"] = "razorpay_test"
+    order["demoMode"] = True
+    ref.update({"orderId": order["orderId"], "orderAmount": paise, "paymentStatus": "pending", "demoMode": True})
     return order
+
+
+def simulate_booking_payment(db, uid: str, booking_id: str, outcome: str) -> dict:
+    """Process a simulated demo test payment (success, failed, cancelled) with full backend ledger guarantees."""
+    require_role(db, uid, {"customer"})
+    if outcome not in ("success", "failed", "cancelled"):
+        raise CommerceError(400, "Invalid simulated payment outcome.")
+    if outcome == "failed":
+        res = record_failed_payment(db, uid, booking_id, f"sim_order_{booking_id[:12]}", "Simulated test payment failure")
+        return res
+
+    booking_ref = db.collection("bookings").document(booking_id)
+    transaction = db.transaction()
+
+    @fb_firestore.transactional
+    def _txn(tx):
+        snap = booking_ref.get(transaction=tx)
+        if not snap.exists:
+            raise CommerceError(404, "Booking not found.")
+        booking = snap.to_dict() or {}
+        if booking.get("customerId") != uid:
+            raise CommerceError(403, "Not your booking.")
+        if booking.get("paymentStatus") == "paid":
+            raise CommerceError(409, "Already paid.")
+        amount = _money(booking.get("quote"))
+        if amount <= 0 or booking.get("status") != "completed":
+            raise CommerceError(400, "Payment opens after OTP service completion and mechanic quote.")
+
+        now = fb_firestore.SERVER_TIMESTAMP
+        if outcome == "cancelled":
+            tx.update(booking_ref, {"paymentStatus": "cancelled"})
+            return {"cancelled": True, "status": "cancelled", "mechanicId": booking.get("mechanicId"), "amount": amount}
+
+        mech_id = booking.get("mechanicId", "")
+        wallet_current = {}
+        if mech_id:
+            w_snap = db.collection("wallets").document(mech_id).get(transaction=tx)
+            wallet_current = w_snap.to_dict() if w_snap.exists else {}
+        shares = split_commission(amount)
+        payment_id = f"sim_pay_{booking_id[:8]}_{secrets.token_hex(4)}"
+        order_id = booking.get("orderId") or f"sim_order_{booking_id[:12]}"
+        receipt = f"DEMO-{booking_id[:6].upper()}"
+        tx.update(booking_ref, {
+            "paymentStatus": "paid",
+            "paymentId": payment_id,
+            "orderId": order_id,
+            "receipt": receipt,
+            "paidAt": now,
+            "settled": True,
+            "settledAt": now,
+            "commission": shares["commission"],
+            "mechanicEarning": shares["mechanicEarning"],
+            "demoMode": True,
+        })
+        tx.set(db.collection("payments").document(payment_id), {
+            "bookingId": booking_id,
+            "customerId": uid,
+            "mechanicId": mech_id,
+            "amount": amount,
+            "status": "paid",
+            "type": "service",
+            "orderId": order_id,
+            "receipt": receipt,
+            "commission": shares["commission"],
+            "mechanicEarning": shares["mechanicEarning"],
+            "settled": True,
+            "testMode": True,
+            "demoMode": True,
+            "createdAt": now,
+        })
+        if mech_id:
+            _credit_wallet(
+                tx, db, mech_id,
+                shares["mechanicEarning"], shares["commission"],
+                booking_id, "Simulated service earning (85% demo ledger)", wallet_current,
+            )
+        return {
+            "paid": True,
+            "receipt": receipt,
+            "paymentId": payment_id,
+            "commission": shares["commission"],
+            "mechanicEarning": shares["mechanicEarning"],
+            "mechanicId": mech_id,
+            "amount": amount,
+            "demoMode": True,
+        }
+
+    res = _txn(transaction)
+    if res.get("paid"):
+        notify_user(db, uid, "Demo Payment Successful", f"Simulated ₹{res['amount']:.0f} test payment completed ({res['receipt']}).", kind="payment", booking_id=booking_id)
+        notify_user(db, res.get("mechanicId", ""), "Demo Earning Credited", f"₹{res['mechanicEarning']:.0f} (85%) added to your demo wallet.", kind="payment", booking_id=booking_id)
+    elif res.get("cancelled"):
+        notify_user(db, uid, "Payment Cancelled", "Demo test payment was cancelled. You can retry anytime.", kind="payment", booking_id=booking_id)
+    return res

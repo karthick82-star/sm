@@ -5,6 +5,7 @@ import {
 } from "firebase/auth";
 import { doc, getDoc, setDoc, serverTimestamp } from "firebase/firestore";
 import { auth, db } from "./firebase";
+import { apiPost } from "./utils/api";
 
 const Ctx = createContext(null);
 export const useAuth = () => useContext(Ctx);
@@ -33,7 +34,11 @@ export function AuthProvider({ children }) {
         if (u) {
           setFaceSessionVerified(sessionStorage.getItem(faceKey(u.uid)) === "1");
           const snap = await getDoc(doc(db, "users", u.uid));
-          setProfile(snap.exists() ? { id: u.uid, ...snap.data() } : null);
+          const prof = snap.exists() ? { id: u.uid, ...snap.data() } : null;
+          setProfile(prof);
+          if (prof?.role === "mechanic") {
+            apiPost("/api/wallet/ensure").catch(() => {});
+          }
         } else {
           setProfile(null);
           setFaceSessionVerified(false);
@@ -82,6 +87,7 @@ export function AuthProvider({ children }) {
         services: ["puncture", "battery", "engine", "repair", "towing"],
         location: null, createdAt: serverTimestamp(),
       });
+      apiPost("/api/wallet/ensure").catch(() => {});
     }
     setProfile({ id: uid, name, email, phone, role });
   };

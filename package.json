@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "postinstall": "node scripts/copy-models.js",
     "test": "vitest run",
-    "test:rules": "firebase emulators:exec --only firestore --project spot-mechanic-test \"vitest run -c vitest.rules.config.js\""
+    "test:rules": "firebase emulators:exec --only firestore --project spot-mechanic-test \"vitest run -c vitest.rules.config.js\"",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@vladmandic/face-api": "^1.7.13",
@@ -21,10 +22,11 @@
     "react-router-dom": "^6.23.0"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^4.3.0",
-    "vite": "^5.2.0",
-    "vitest": "^1.6.1",
     "@firebase/rules-unit-testing": "^3.0.4",
-    "firebase-tools": "^13.10.0"
+    "@playwright/test": "^1.66.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "firebase-tools": "^13.10.0",
+    "vite": "^5.2.0",
+    "vitest": "^1.6.1"
   }
 }

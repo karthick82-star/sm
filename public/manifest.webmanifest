@@ -1,0 +1,17 @@
+{
+  "name": "Spot Mechanic — Roadside Assistance (Demo Mode)",
+  "short_name": "SpotMechanic",
+  "description": "Book roadside mechanics with fixed service pins, live GPS tracking, OTP verification, and demo wallet mode.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f8fb",
+  "theme_color": "#0b1f3a",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

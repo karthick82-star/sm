@@ -5,6 +5,27 @@ export const SERVICE_CENTER = {
 };
 export const SERVICE_RADIUS_KM = 15;
 
+export const DEFAULT_ZONES = [
+  {
+    id: "trichy-jk-palakarai",
+    name: SERVICE_CENTER.name,
+    lat: SERVICE_CENTER.lat,
+    lng: SERVICE_CENTER.lng,
+    radiusKm: SERVICE_RADIUS_KM,
+    baseFare: 150,
+    perKmRate: 15,
+    active: true,
+  },
+];
+
+export const SERVICE_BASE_RATES = {
+  puncture: 150,
+  battery: 250,
+  engine: 400,
+  repair: 300,
+  towing: 500,
+};
+
 export function distanceKm(a, b) {
   const R = 6371, rad = (d) => (d * Math.PI) / 180;
   const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
@@ -13,8 +34,44 @@ export function distanceKm(a, b) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
-export function isInsideServiceArea(loc) {
-  return Boolean(loc?.lat && loc?.lng && distanceKm(SERVICE_CENTER, loc) <= SERVICE_RADIUS_KM);
+export function findActiveZone(loc, zones = DEFAULT_ZONES) {
+  if (!loc?.lat || !loc?.lng) return null;
+  const list = zones && zones.length ? zones : DEFAULT_ZONES;
+  let best = null;
+  let bestDist = Infinity;
+  for (const z of list) {
+    if (z.active === false) continue;
+    const rad = Number(z.radiusKm || SERVICE_RADIUS_KM);
+    const d = distanceKm({ lat: Number(z.lat), lng: Number(z.lng) }, loc);
+    if (d <= rad && d < bestDist) {
+      best = z;
+      bestDist = d;
+    }
+  }
+  return best;
+}
+
+export function isInsideServiceArea(loc, zones = DEFAULT_ZONES) {
+  return Boolean(findActiveZone(loc, zones));
+}
+
+export function estimateFare(service, km = 0, zone = null, priority = "normal") {
+  const svcBase = SERVICE_BASE_RATES[(service || "").toLowerCase()] ?? 250;
+  const zoneBase = Number(zone?.baseFare || svcBase);
+  const baseCharge = Math.round(Math.max(svcBase, zoneBase));
+  const perKmRate = Number(zone?.perKmRate ?? 15);
+  const dist = Math.max(0, Number(km || 0));
+  const distanceCharge = Math.round(dist * perKmRate);
+  const priorityFee = priority === "emergency" ? 100 : 0;
+  return {
+    baseCharge,
+    distanceKm: Number(dist.toFixed(1)),
+    perKmRate,
+    distanceCharge,
+    priorityFee,
+    estimatedFare: baseCharge + distanceCharge + priorityFee,
+    disclaimer: "Estimated price only — final service price may depend on the actual repair.",
+  };
 }
 
 // Public OSRM demo server (OpenStreetMap data). Fine for testing; self-host for production.
@@ -36,5 +93,5 @@ export async function getRoute(from, to) {
 export const STATUS_FLOW = ["pending", "accepted", "on_the_way", "arrived", "repairing", "completed"];
 export const STATUS_LABEL = {
   pending: "Pending", accepted: "Accepted", on_the_way: "On The Way",
-  arrived: "Arrived", repairing: "Repairing", completed: "Completed", rejected: "Rejected",
+  arrived: "Arrived", repairing: "Repairing", completed: "Completed", rejected: "Rejected", cancelled: "Cancelled",
 };

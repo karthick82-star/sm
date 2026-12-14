@@ -13,6 +13,7 @@ import {
   SettingsTab,
 } from "../components/admin/AdminOperations";
 import { WalletsTab } from "../components/admin/AdminWallets";
+import { ZonesTab, SosTab } from "../components/admin/AdminZonesSos";
 
 const NAV = [
   "Overview",
@@ -22,6 +23,8 @@ const NAV = [
   "Bookings",
   "Finance",
   "Wallets",
+  "Service Zones",
+  "SOS Alerts",
   "Live Map",
   "Complaints",
   "Services",
@@ -48,6 +51,8 @@ export default function AdminDashboard() {
   const [faceLogs, setFaceLogs] = useState([]);
   const [wallets, setWallets] = useState([]);
   const [withdrawals, setWithdrawals] = useState([]);
+  const [zones, setZones] = useState([]);
+  const [sosAlerts, setSosAlerts] = useState([]);
 
   useEffect(() => {
     setLoading(true);
@@ -70,6 +75,10 @@ export default function AdminDashboard() {
       onSnapshot(collection(db, "faceVerificationLogs"), h(setFaceLogs), () => {}),
       onSnapshot(collection(db, "wallets"), h(setWallets), () => {}),
       onSnapshot(collection(db, "withdrawals"), h(setWithdrawals), () => {}),
+      onSnapshot(collection(db, "serviceZones"), h(setZones), () => {}),
+      onSnapshot(collection(db, "sosAlerts"), (s) => setSosAlerts(
+        s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))
+      ), () => {}),
     ];
     return () => unsubs.forEach((u) => u());
   }, [profile.id, reloadKey]);
@@ -79,9 +88,11 @@ export default function AdminDashboard() {
   const pendingMechs = mechs.filter((m) => !m.approved).length;
   const openComplaints = complaints.filter((c) => c.status !== "resolved").length;
   const unreadNotes = notifications.filter((n) => !n.read).length;
+  const activeSosCount = sosAlerts.filter((s) => s.status === "active").length;
 
   const badgeFor = (name) => {
     if (name === "Mechanics" && pendingMechs) return pendingMechs;
+    if (name === "SOS Alerts" && activeSosCount) return activeSosCount;
     if (name === "Complaints" && openComplaints) return openComplaints;
     if (name === "Notifications" && unreadNotes) return unreadNotes;
     return null;
@@ -128,6 +139,9 @@ export default function AdminDashboard() {
         </div>
 
         {err && <p className="error">{err}</p>}
+        <div className="demo-banner">
+          <b>DEMO MONEY MODE:</b> Admin dashboard operates on simulated Razorpay test transactions, virtual ₹1,000 mechanic credits, and demo Tuesday withdrawals.
+        </div>
 
         {loading ? (
           <div className="stats">
@@ -148,12 +162,14 @@ export default function AdminDashboard() {
               <CustomersTab users={users} bookings={bookings} payments={payments} complaints={complaints} search={search} upd={upd} />
             )}
             {tab === "Bookings" && (
-              <BookingsTab bookings={bookings} mechs={mechs} search={search} range={range} />
+              <BookingsTab bookings={bookings} mechs={mechs} search={search} range={range} setErr={setErr} />
             )}
             {tab === "Finance" && (
               <FinanceTab payments={payments} bookings={bookings} search={search} range={range} />
             )}
             {tab === "Wallets" && <WalletsTab wallets={wallets} withdrawals={withdrawals} mechs={mechs} bookings={bookings} payments={payments} />}
+            {tab === "Service Zones" && <ZonesTab zones={zones} setErr={setErr} />}
+            {tab === "SOS Alerts" && <SosTab sosAlerts={sosAlerts} setErr={setErr} />}
             {tab === "Live Map" && <LiveMapTab mechs={mechs} bookings={bookings} />}
             {tab === "Complaints" && <ComplaintsTab complaints={complaints} upd={upd} />}
             {tab === "Services" && <ServicesTab svcs={svcs} setErr={setErr} />}

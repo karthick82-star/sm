@@ -832,3 +832,56 @@ select {
   margin: 8px 0;
   font-size: .88rem;
 }
+
+.chart-wrap {
+  position: relative;
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+html, body {
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.grid2 > *, .grid3 > *, .stack > *, .admin-main > * {
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .admin-side {
+    display: flex;
+    overflow-x: auto;
+    gap: 6px;
+    padding: 8px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .side-item {
+    width: auto;
+    white-space: nowrap;
+    flex-shrink: 0;
+    padding: 8px 12px;
+    font-size: .88rem;
+  }
+}
+
+@media (max-width: 640px) {
+  .nav {
+    padding: 10px 12px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .brand { font-size: 1.05rem; }
+  .nav-right { gap: 8px; flex-wrap: wrap; }
+  .container { margin: 12px auto; padding: 0 10px; }
+  .card { padding: 14px 12px; border-radius: 12px; }
+  .stats { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .stat h2 { font-size: 1.3rem; }
+  .btn { padding: 9px 12px; font-size: .88rem; }
+  .admin-bar input, .admin-bar select { max-width: 100%; width: 100%; }
+  .row { flex-wrap: wrap; }
+  .leaflet-container { max-height: 320px !important; }
+  .tracker { font-size: .62rem; }
+  .drop { position: fixed; left: 10px; right: 10px; top: 56px; width: auto; }
+}
